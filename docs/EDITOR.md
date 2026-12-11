@@ -1,6 +1,5 @@
 # 编辑器性能副本：实现笔记
 
-播放器是另一个项目，见 [PLAYER.md](PLAYER.md)。
 
 这个项目不重写编辑器，而是**对官方桌面版打补丁**：从 `C:\Program Files\kitten4-desktop`
 整份复制到 `dist/Kitten4编辑器/`，再用 `tools/patch_editor.js` 改掉几个热点。
@@ -177,6 +176,48 @@ Object.keys(s.blocks).forEach(k => { insertOp(["blocks",k], s.blocks[k]) ... })
 正确性：加完再删，子树 521 块的 JSON **逐字节回到原样**（`diffBlocks: 0`）；
 doc 块数 5513→5514、`mutation` 里的 `elseif` 与工作区一致；
 `undo/redo` 序列 `[2,1,2,1]`；加层后 `Blockly.mainWorkspace` 引用不变（没有触发 refresh）。
+
+### 6c-补：`same()` 必须比 `mutation`（多层嵌套加分支 → 编译错误 / 分支消失）
+
+上面那套「内容等价」压缩有个副作用：判等函数 `same(a,b)` 只比 `canon()` 归一化后的内容，
+**不看 `blocks[id].mutation`**（它是 XML 字符串，`canon` 把它当普通值原样带过去，
+但归一化过程中 `shadows`/`fields` 的差异被抹平后，很多块整体被判「没变」）。
+
+症状（第 2 轮用户实测）：**多层 else-if 嵌套下再加一层分支**，
+- 点运行 → `角色编译错误`；或
+- 分支显示出去了，**运行一次后自己消失**。
+
+根因链：
+
+1. 加一层 else-if，实际变化只有 if 块自己的 `mutation` 串（`<mutation elseif="N" else="0"/>` 里的 N+1）
+   加 1 个 shadow 块 —— 其它键全被判等函数抹成「无变化」。
+2. `same()` 返回 true → 该块不产生 `insertOp`/`replaceOp` → **doc 不提交**。
+3. 但 UI 层 `mutation` 已经同步（工作区 XML 变了）→ 两边不一致。
+4. 编译器读的是 **doc JSON 里的 `mutation`**（不是工作区），拿到旧的 `elseif="N"`
+   → 解析出的分支数与实际积木数不符 → `角色编译错误`；
+   若中途某次回写拿工作区状态覆盖回来，多出来的分支就从 doc 里被刷掉 → **分支消失**。
+
+修法（`tools/patch_editor.js`，`MUT_NEW` 段）：
+
+```js
+// 把 mutation XML 串解析成「属性 → 值」再排序拼回；跳过 xmlns，丢掉空值和 "0"
+// （只改 elseif 层数时，只有这里能看出差别）
+var mutSig = function(b){ /* ... */ };
+// 修复前：var same=function(a,b){return eq(canon(a),canon(b))};
+var same = function(a,b){ return mutSig(a)===mutSig(b) && eq(canon(a),canon(b)) };
+```
+
+A/B 复现：把 `same()` 还原成旧版放进 `_tmp/k4old`（同 bundle，只换这一行），
+用 `_probe/ed_n7.js`（在已有 2 层 else-if 上再加 2 层）→ 点运行 → `ed_n10.js` 读
+`docMut` / `wsMut` / `elseif` / `desc` 四项对比：
+
+| | doc 里的 elseif | 工作区 elseif | 编译 |
+|---|---|---|---|
+| 旧版 `same` | 2（过期） | 4 | 角色编译错误 / 分支被刷掉 |
+| 新版 `same` | 4 | 4 | 正常，运行后仍为 4 |
+
+注意：只要判定「有变化」就必须**连 `mutation` 一起写进 doc**，不能只补新 shadow 块 ——
+否则 op 应用成功、doc 也变了，但 `mutation` 还是旧值，症状不变。
 
 ---
 
@@ -472,10 +513,10 @@ env -u ELECTRON_RUN_AS_NODE -u NODE_OPTIONS node _probe/ed.js \
 - 一律用 `ws.scroll_xy` 取基准位置（CSS 版 attribute 是 0），交替多轮取稳定值；
 - 端到端 fps 会被场景负载带偏，只比微基准和「函数自时间占比」；
 - 大对象别直接回传（CDP 会 SIGTERM），走 `POST /k4p/dump` 落盘；
-- 截图的 frame 0 是播放器、frame 1 是壳（`window.k4p` 只在壳里）。
+- 截图前先确认 target 是编辑器页面（`_probe/ed.js` 默认连 `dist/Kitten4编辑器`）。
 
 prof 分析脚本：`tools/prof_top.js --stacks`（调用路径总时间）、`--kids=函数名`（直接子调用），
-用来定位被压缩的函数名。
+用来定位被压缩的函数名。播放器仓库里也有一份同名脚本，只做播放器侧的采样分析。
 
 ---
 
@@ -509,13 +550,12 @@ prof 分析脚本：`tools/prof_top.js --stacks`（调用路径总时间）、`-
 - **cull 要节流**：逐帧 toggle `display` 比不裁剪还慢。
 - **隐藏控件的动画会拖垮整页**：`visibility` / `will-change` / `contain:paint` 都无效，
   只有 `content-visibility:hidden`。
-- **`patch_num.js restore` 会冲掉 `.bak`**（播放器侧），restore 后要重跑 apply。
-- **截图要等 15~20s**；`_probe/ed.js` 的 frame 0 是播放器、frame 1 是壳。
+- **截图要等 15~20s**：作品加载完才画出来，早了只有空画布。
 - 文件被占用时先 `taskkill //IM "源码编辑器4.0.exe" //F`。
 
 ---
 
-## 文件地图（编辑器侧）
+## 文件地图
 
 ```
 src/editor/
@@ -539,7 +579,7 @@ _bench/
   ed_*.jpg / v2_*.jpg  截图对比
 ```
 
-测试作品：`_probe/chipmunk2d.bcm4`（5513 块，压力测试）、`examples/预瞄.bcm4`（28 块，小作品路径必须用它）。
+测试作品不入库（他人作品数据）：`_probe/chipmunk2d.bcm4`（5513 块，压力测试）、`预瞄.bcm4`（28 块，小作品路径必须用它）。
 
 ---
 
@@ -550,4 +590,4 @@ env -u ELECTRON_RUN_AS_NODE -u NODE_OPTIONS "dist/Kitten4编辑器/源码编辑�
 ```
 
 否则 Electron 会以 Node 模式启动，或 `NODE_OPTIONS` 注入的 shim 把 `fs.rmSync` 改成回收站操作，
-导致 G: 盘路径删除报 `EBUSY`。播放器侧同样的注意事项见 [PLAYER.md](PLAYER.md#本地开发环境注意)。
+导致 G: 盘路径删除报 `EBUSY`。

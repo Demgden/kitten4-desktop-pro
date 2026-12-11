@@ -50,6 +50,50 @@ function findBundle(root) {
   return f ? path.join(dir, f) : null;
 }
 
+function findPainterChunks(root) {
+  const dir = path.join(root, 'resources', 'app', 'build');
+  return fs
+    .readdirSync(dir)
+    .filter((x) => /^\d+\.[0-9a-f]+\.js$/.test(x))
+    .map((x) => path.join(dir, x))
+    .filter((f) => {
+      try { return fs.readFileSync(f, 'utf8').includes('at(e.exportSVG())'); } catch (_) { return false; }
+    });
+}
+
+/**
+ * 造型（画板）导出：paper.js 的 Layer#exportSVG 返回的是 <svg>，不是 <g>。
+ * 原实现把它直接塞进外层 <svg>，于是产物变成 <svg><svg transform=...>…</svg></svg>。
+ * 内层 <svg> 是一个新视口，会按自身视口裁剪（且 Chromium 对嵌套 svg 的 transform 处理
+ * 与 <g> 不同），实测 <img> 渲染出来一个不透明像素都没有 —— 造型保存后整只消失。
+ * 手绘的帧是 Group，导出是 <g>，所以只有「导入的 SVG / 位图」这条路径会中招。
+ *
+ * 修法：把内层 <svg> 换成 <g>，属性照搬（宽高/viewBox/xmlns 丢掉，定位靠外层算好的
+ * scale/translate），子节点整体搬过去。
+ */
+const SVG_FIX = (v) =>
+  v + '="svg"===(' + v + ').nodeName?/*k4p-svg*/function(x){' +
+  'var g=document.createElementNS("http://www.w3.org/2000/svg","g");' +
+  'for(var i=0;i<x.attributes.length;i++){var a=x.attributes[i];' +
+  '/^(width|height|viewBox|xmlns|xmlns:xlink)$/.test(a.name)||g.setAttribute(a.name,a.value)}' +
+  'for(;x.firstChild;)g.appendChild(x.firstChild);return g}(' + v + '):' + v + ',';
+
+const SVG_EDIT = {
+  name: '造型导出：内层 <svg> → <g>（导入 SVG 保存后消失）',
+  already: (s) => (s.split('/*k4p-svg*/').length - 1) >= 2,
+  apply: (s) => {
+    let out = s;
+    let n = 0;
+    for (const probe of ['h=at(e.exportSVG()),', 's=at(n.exportSVG()),']) {
+      if (!out.includes(probe)) continue;
+      const v = probe[0];
+      out = out.replace(probe, probe + SVG_FIX(v));
+      n++;
+    }
+    return n ? out : null;
+  },
+};
+
 const DES_OLD =
   'get_descendants=function(e,t){void 0===e&&(e=!1),void 0===t&&(t=!1);for(var n=[this],r=this.get_children(e),i=0;i<r.length;i++){var o=r[i];t&&o.is_shadow()||n.push.apply(n,o.get_descendants(e,t))}return n}';
 
@@ -151,7 +195,7 @@ const MUT_NEW =
   'var r=n||this.get_current_ws_json(),' +
   'a=this.Blink.json.get_block_data_by_id(r,e),' +
   's=t,c=[];' +
-  'try{if(window.__k4pDocOn){window.__k4pDoc=r;window.__k4pNew=s}}catch(_){}' +
+  'try{if(window.__k4pDocOn){window.__k4pDoc=r;window.__k4pNew=s;window.__k4pMgr=this;window.__k4pOps=c}}catch(_){}' +
   'var okOld=!!(a&&a.blocks&&a.blocks[e]&&s&&s.blocks);' +
   'var eq=function(a,b){' +
   'if(a===b)return!0;' +
@@ -170,7 +214,18 @@ const MUT_NEW =
   'if(kk==="location"||kk==="field_constraints"||kk==="field_extra_attr")continue;' +
   'var y=canon(v[kk]);if(y!=="")o[kk]=y}' +
   'return Object.keys(o).length?o:""};' +
-  'var same=function(a,b){return eq(canon(a),canon(b))};' +
+  // mutation 必须严格两边一致：doc 里空 mutation 归一化后是 ""，
+  // canon 会把空串当"没有该字段"丢掉 → 子集比较判成"没变" → 加 else if 层时
+  // doc 的 mutation 停在旧值，连接却多了 IF1/DO1 → 编译报"当前角色编译错误"，
+  // 或编译按旧 mutation 生成 → 新分支运行一次就没了。
+  'var mutSig=function(b){' +
+  'var m=b&&b.mutation;if(m===null||m===void 0)return "";var s=String(m);if(!s)return "";' +
+  'var re=/([a-zA-Z_:][-a-zA-Z0-9_:.]*)="([^"]*)"/g,kv={},x;' +
+  'while((x=re.exec(s)))if(x[1]!=="xmlns")kv[x[1]]=x[2];' +
+  'var ks=Object.keys(kv).sort(),out=[];' +
+  'for(var i=0;i<ks.length;i++){var k=ks[i],v=kv[k];if(v===""||v==="0")continue;out.push(k+"="+v)}' +
+  'return out.join("&")};' +
+  'var same=function(a,b){return mutSig(a)===mutSig(b)&&eq(canon(a),canon(b))};' +
   // 兜底：doc 里查不到这个块（极罕见），按官方做法整棵子树全删全插，绝不丢事件
   'if(!okOld){' +
   'if(a&&a.blocks){' +
@@ -311,6 +366,7 @@ function main() {
     process.exit(2);
   }
   const bundle = findBundle(root);
+  const painterChunks = findPainterChunks(root);
   const html = path.join(root, 'resources', 'app', 'build', 'index.html');
   const mainJs = path.join(root, 'resources', 'app', 'main', 'index.js');
   const perfDst = path.join(root, 'resources', 'app', 'build', 'k4p-perf.js');
@@ -319,7 +375,7 @@ function main() {
   const swapDst = path.join(root, 'resources', 'app', 'build', 'k4p-cloudswap.js');
 
   if (opt.restore) {
-    for (const f of [bundle, html, mainJs].filter(Boolean)) {
+    for (const f of [bundle, html, mainJs, ...painterChunks].filter(Boolean)) {
       if (fs.existsSync(f)) console.log('restore ' + path.basename(f) + ' → ' + restoreFile(f));
     }
     if (fs.existsSync(perfDst)) fs.unlinkSync(perfDst);
@@ -376,6 +432,15 @@ function main() {
       },
     },
   ]);
+
+  const painterRep = [];
+  if (want('svg')) {
+    if (!painterChunks.length) painterRep.push(['造型导出 SVG 根节点', 'FAIL(没找到画板 chunk)']);
+    for (const pc of painterChunks) {
+      const r = patchFile(pc, [SVG_EDIT]);
+      for (const [n, v] of r.report) painterRep.push([n + ' @' + path.basename(pc), v]);
+    }
+  } else painterRep.push(['造型导出 SVG 根节点', 'skip(未选)']);
 
   const perfSrc = path.join(__dirname, '..', 'src', 'editor', 'perf.js');
   const cullSrc = path.join(__dirname, '..', 'src', 'editor', 'cull.js');
@@ -457,6 +522,7 @@ function main() {
 
   console.log('目标：' + root);
   for (const [n, r] of b.report) console.log('  bundle  ' + n + ' → ' + r);
+  for (const [n, r] of painterRep) console.log('  painter ' + n + ' → ' + r);
   for (const [n, r] of h.report) console.log('  html    ' + n + ' → ' + r);
   for (const r of mainRep) console.log('  main    ' + r);
   console.log(opt.check ? '(只检查，未写入)' : '完成');

@@ -1,182 +1,21 @@
-# Kitten4 播放器 & 编辑器副本
+# Kitten4 桌面编辑器（性能副本）
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey.svg)](#已知限制)
-[![Download:Release](https://img.shields.io/badge/Download-kitten4播放器-freen.svg)](https://github.com/Demgden/kitten4_player_pro/releases/latest)
 
-两个并列项目，互不依赖：
+官方桌面编辑器（编程猫「源码编辑器 4.0」）**整份复制后打补丁**：功能与安装版完全一致，
+只修积木多时的卡顿，并补上整页缩放。安装版本身一行不动。
 
-1. **播放器**——把 Kitten4（编程猫）作品当普通游戏玩：**本地 `.bcm4` 双击就开，作品号粘进输入框就能玩**，不用开编辑器，也不用先绕进社区网站。额外附有函数调用及性能消耗监测。
-2. **编辑器性能副本**——官方桌面编辑器整份复制后打补丁，功能不变，只修积木多时的卡顿，并支持整页缩放。
+纯播放器是另一个独立项目（[kitten4_player_pro](https://github.com/Demgden/kitten4_player_pro)），
+两者互不依赖。
 
-| 项目 | 产物 | 文档 |
+| 项目 | 产物 | 实现笔记 |
 |---|---|---|
-| Kitten4 播放器 | `dist/Kitten4播放器/` | [docs/PLAYER.md](docs/PLAYER.md) |
-| Kitten4 编辑器（性能副本） | `dist/Kitten4编辑器/` | [docs/EDITOR.md](docs/EDITOR.md) |
-
-完整文档索引见 [docs/README.md](docs/README.md)。
+| 编辑器性能副本（本仓库） | `dist/Kitten4编辑器/` | [docs/EDITOR.md](docs/EDITOR.md) |
 
 ---
 
-## 一、播放器
-
-官方播放器本身是好的，问题在于它总被包在别的东西里：想玩线上的作品得先打开社区站（导航、推荐流、评论、金币一个不少），想玩自己存在电脑里的 `.bcm4` 则必须打开整个编辑器。
-
-这个项目把官方播放器（`player_v2`）搬到本地跑，外面套一个极小的壳：`一个窗口、一个首页、一个本地 HTTP 服务`，并对编译运行进行了一些优化。
-
-> 运行性能比官方播放器快约600%
-
-| 能做 | 不搞 |
-|---|---|
-| 打开本地 `.bcm4` / `.bcm` 作品 | 编辑作品、改积木 |
-| 输入作品号或作品链接直接玩 | 上传、发布、分享作品 |
-| 看“任务管理器” | 改进程 |
-| 登录后等同官方播放器(云变量) | 社区浏览、评论、点赞、小鱼干 |
-
----
-
-### 功能
-
-**播本地作品**
-- 拖进窗口、点「选择文件」、或把文件拖到 exe 图标上
-- 运行一次 `安装文件关联.bat` 后，`.bcm4` 双击直接播
-- 缺编译产物的作品（编辑器里没运行过、或被裁剪过）会自动现场编译补上，不再报「打开作品失败」
-
-**按作品号播线上作品**
-- 认这几种输入：`335327306`（作品id） / `player.codemao.cn/new/<id>` / `shequ.codemao.cn/work/<id>` / `pickcat.dao3.fun/works/<uuid>`
-- 自动查版本，作者更新了会重下；下载完缓存在本地，第二次打开是秒级
-- 断网时，之前打开过的作品照样能玩
-
-**可选登录**
-- 手机号 / 邮箱 + 密码登录编程猫账号，密码只在登录那一刻用一次，不落盘
-- 登录后作品请求带身份，自己的未公开作品也能打开
-
-**运行信息面板**（任务管理器式双页签）
-- 标题栏「运行信息」或播放中按 `F9`，右侧浮层实时显示帧率、每帧脚本耗时、每帧执行积木数
-- **进程**：按角色列出总耗时、占比和条形（克隆体归到所属角色），一眼看出是谁在拖性能
-- **详细信息**：分列调用树，点一行就在左边展开它的子调用（自身 / 含子调用 / 调用次数），每列按消耗降序；
-  可以按住拖动或 `Shift+滚轮` 横向平移，每列自己竖向滚动
-- 点进程页的角色直接跳到它的调用树
-- 面板关闭时不做任何计时，零开销；打开时约有 5~10% 的采样开销
-
-**快捷键**
-- `Ctrl+O` 打开文件 · `Ctrl+L` 输入作品号 · `Ctrl+R` 重开当前作品 · `F11` 全屏 · `F9` 运行信息
-
----
-
-### 快速开始
-
-#### 用现成的绿色版
-
-```bash
-npm install
-node tools/build_portable.js
-```
-
-产物在 `dist/Kitten4播放器/`，整个文件夹拷到任意位置，双击 `Kitten4播放器.exe` 即用，不必安装、不写注册表。约 240 MB，体积主要是 Electron 运行时。
-
-**或在发布页[Release](releases/tag/v1.0.0)直接下载编译版本（推荐）**
-
-详细的中文使用说明是同目录的 `使用说明.txt`（打包时自动生成）。
-
-#### 从源码直接跑
-
-```bash
-npm install
-npm start          # 或 npm run dev，带开发者工具
-```
-
-需要 Node 18+ 和 Windows。首次运行会下载 Electron（约 100 MB）。
-
-> 在 Windows Git Bash 里手动启动 Electron 时，前缀加上 `env -u ELECTRON_RUN_AS_NODE -u NODE_OPTIONS`，否则可能以 Node 模式启动、或打包脚本删除文件时报 `EBUSY`。原因写在 [docs/PLAYER.md](docs/PLAYER.md)。
-
----
-
-### 用法
-
-#### 打开本地作品
-
-三种方式，随便挑：
-
-1. 把 `.bcm4` 文件拖进窗口
-2. 点首页的「选择文件」
-3. 把文件拖到 `Kitten4播放器.exe` 的图标上（等价于命令行带路径启动）
-
-想双击就播，先运行一次 `安装文件关联.bat`（只写当前用户注册表）；不想用了运行 `卸载文件关联.bat`。
-
-#### 播线上作品
-
-在首页输入框里填作品号，回车或点「在线播放」：
-
-| 你手上的东西 | 直接粘进去就行 |
-|---|---|
-| 作品号 | `335327306` |
-| 播放页链接 | `player.codemao.cn/new/335327306` |
-| 社区作品页 | `shequ.codemao.cn/work/335327306` |
-| PICKCAT 作品页 | `pickcat.dao3.fun/works/<uuid>`（会自动换成源作品号） |
-
-第一次打开要下载作品数据（通常几 MB 到几十 MB），首页会显示解析、下载、启动的进度。下载完存到本地，下次打开只比对版本，1 秒级进画面。
-
-#### 登录（可选）
-
-首页账号条点「登录」，填手机号或邮箱 + 密码。登录后：
-
-- 拉作品、拉数据都带你的身份，**自己的私密作品可以直接用作品号打开**
-- 作品里的云数据积木连官方服务器真实读写（排行榜、跨设备存档那类）
-
-密码不保存。本地只留一个登录令牌，存在 `%APPDATA%\kitten4-player\account.json`，点「退出」即删。不登录也能玩，只是云数据按本地模拟跑。
-
----
-
-### 它为什么比官方页面快
-
-不是因为播放器换了实现——用的就是官方 `player_v2`。快在两层：
-
-**一、砍掉外壳。** 官方社区页要先加载整个社区站，播放器只是其中一块；这里直接裸加载播放器。
-
-**二、改运行时。** 这部分是本项目自己做的：
-
-| 改动 | 效果 |
-|---|---|
-| 数学积木从 decimal.js 改原生浮点 | 单次运算 1337 ns → 21.7 ns（约 60×） |
-| 去掉代码生成器里只为编辑器高亮服务的调度指令 | 生成源码 9.86 MB → 4.59 MB（−53%） |
-| 解释器热路径（列表反查、时钟、让出判定、域函数转发） | 列表反查 5915 ns → 30 ns，时钟 609 ns → 83 ns |
-| 生成代码骨架（死 pc 写入、帧字段提局部） | 真实脚本遍历 16.6 µs → 9.7 µs（+71%） |
-| 作品数据本地托管 + 缓存 | 第二次打开 1 秒级，断网可玩 |
-
-florr（335327306）实测「每帧用时」从 0.16 降到 0~0.09，画面里那个 `fps 51` 就是它跑出来的。更完整的逆向过程、接口细节在 [docs/PLAYER.md](docs/PLAYER.md)。
-
----
-
-### 数据存哪
-
-```
-%APPDATA%\kitten4-player\
-  state.json      最近打开记录
-  account.json    登录令牌（点退出即删）
-  online\         在线作品缓存，删掉即可释放空间（会重新下载）
-```
-
-在资源管理器地址栏粘贴 `%APPDATA%\kitten4-player` 就能打开。
-
-### 已知限制
-
-**只有 Windows x64。** 目前只打包了 Windows x64，代码本身是 Electron，理论上换平台重新打包即可，但没测过。
-
-**编辑器副本与安装版不能同时开。** 两者共用同一份工程数据（`%APPDATA%\electron_for_kitten4`），
-后开的那个会被单实例锁切回先开的窗口。
-
----
-
-## 二、编辑器（性能副本，可选）
-
-`dist/Kitten4编辑器/` 是从 `C:\Program Files\kitten4-desktop` **整份复制后打补丁**的副本，
-**功能与安装版完全一致**，安装版本身一行不动。它不是本仓库构建出来的，而是官方产物 + 补丁脚本。
-
-双击 `源码编辑器4.0.exe` 直接用。它与安装版共用同一份工程数据（`%APPDATA%\electron_for_kitten4`），
-所以**两者不能同时开**。
-
-### 修了什么
+## 修了什么
 
 | 问题 | 官方 | 副本 |
 |---|---|---|
@@ -186,27 +25,82 @@ florr（335327306）实测「每帧用时」从 0.16 降到 0~0.09，画面里�
 | if 块点一次 `+` 加层 | 13.4 s | **0.22 s** |
 | 界面在大屏上占比过大 | 只能缩放积木区 | 整页 `Ctrl+= / Ctrl+- / Ctrl+0` |
 
-细节、测量数据、踩过的坑都在 [docs/EDITOR.md](docs/EDITOR.md)；
-面向使用者的 9 条说明（含怎么关掉每一项）是 `dist/Kitten4编辑器/【优化说明】.txt`。
+另外「保存」旁多了一个「以本地作品替换」（用本地 `.bcm4` 覆盖当前云端作品内容，`work_id` 不变）。
 
-### 重新打补丁
+细节、测量数据、踩过的坑都在 [docs/EDITOR.md](docs/EDITOR.md)；
+面向使用者的 9 条说明（含怎么关掉每一项）是产物目录里的 `【优化说明】.txt`，由补丁器生成。
+
+---
+
+## 用法
+
+双击 `dist/Kitten4编辑器/源码编辑器4.0.exe` 直接用。
+
+**与安装版共用同一份工程数据**（`%APPDATA%\electron_for_kitten4`），所以**两者不能同时开**——
+后开的那个会被单实例锁切回先开的窗口。工程数据都在这个目录里，删副本目录不会丢工程。
+
+---
+
+## 重新打补丁
 
 ```bash
 node tools/patch_editor.js --check     # 先检查能不能对上
 node tools/patch_editor.js             # 打上（幂等，自动留 .k4p.bak）
-node tools/patch_editor.js --restore    # 还原成官方原版
+node tools/patch_editor.js --restore   # 还原成官方原版
 ```
+
+- 默认目标是 `dist/Kitten4编辑器/`，用 `--target=路径` 指向别的安装目录（必须含 `resources/app`）。
+- `--steps=des,sel,mut,pan,cull,quiet,main` 只打其中几步。
+- 只依赖 Node 18+，不需要 `npm install`。
+
+重新准备一份副本时，把官方安装目录（默认 `C:\Program Files\kitten4-desktop`）整份拷到
+`dist/Kitten4编辑器/` 再跑补丁器即可。
+
+---
+
+## 目录
+
+```
+src/editor/
+  perf.js      workspace_to_json 单遍收集（注入 build/k4p-perf.js）
+  cull.js      积木视口裁剪 + 平移节流（注入 build/k4p-cull.js）
+  quiet.js     隐藏控件不渲染（注入 build/k4p-quiet.js）
+  cloudswap.js 「以本地作品替换」按钮（注入 build/k4p-cloudswap.js）
+tools/
+  patch_editor.js   打补丁 / 检查 / 还原 / 指定目录
+  prof_top.js       CDP profile 分析（--stacks / --kids=函数名）
+docs/
+  README.md         文档索引
+  EDITOR.md         实现笔记
+dist/Kitten4编辑器/   官方产物副本 + 补丁（不入库）
+```
+
+---
+
+## 本地开发环境注意
+
+```bash
+env -u ELECTRON_RUN_AS_NODE -u NODE_OPTIONS "dist/Kitten4编辑器/源码编辑器4.0.exe"
+```
+
+否则 Electron 会以 Node 模式启动，或 `NODE_OPTIONS` 注入的 shim 把 `fs.rmSync` 改成回收站操作，
+导致 G: 盘路径删除报 `EBUSY`。
+
+文件被占用时先 `taskkill //IM "源码编辑器4.0.exe" //F`。
+
+## 已知限制
+
+**只有 Windows x64。** 补丁针对官方 4.11.20 的 Electron 33 产物（`kitten.<hash>.js`），
+官方换版本后 `--check` 会先告诉你哪一处对不上。
 
 ---
 
 ## 声明与许可
 
-本项目通过本地托管官方播放器，运行公开或自己拥有的作品。**游戏内容、运行时、商标均归编程猫官方所有。**
+本项目不修改、不重分发官方安装包：仓库里只放补丁脚本和注入脚本，
+编辑器本体由使用者自己从官方安装目录复制。
 
-本项目自身写的代码（`src/main`、`src/player` 下的脚本、`src/shell`、`tools`、文档）以 [MIT 许可](LICENSE) 发布：可以自由使用、修改、分发、商用，保留版权声明即可。
+本项目自身写的代码（`src/editor`、`tools`、文档）以 [MIT 许可](LICENSE) 发布，
+可以自由使用、修改、分发、商用，保留版权声明即可。编辑器本体及其中的资源版权归编程猫官方所有。
 
-`src/player/build/` 里是官方播放器的构建产物，版权归官方，不适用 MIT。
-
-请遵守官方服务条款：不要用登录态做自动化批量请求，不要用它分发他人作品，也不要用于绕过平台的权限机制。
-
-![欢迎页](docs/screenshots/welcome.png)
+请遵守官方服务条款，不要用它绕过平台的权限机制。
