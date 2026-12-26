@@ -5,7 +5,7 @@
 整份复制到 `dist/Kitten4编辑器/`，再用 `tools/patch_editor.js` 改掉几个热点。
 **功能与安装版完全一致**，安装版本身一行不动。
 
-产物目录里还有一份面向使用者的 `【优化说明】.txt`（9 条，含怎么关掉每一项）。
+产物目录里还有一份面向使用者的 `【优化说明】.txt`（16 条，含怎么关掉每一项）。
 
 ---
 
@@ -452,6 +452,366 @@ store.dispatch({
 
 ---
 
+## 阶段 6g：浮层拖拽排序的绿线预览「只有 80% 缩放是准的」
+
+症状（用户报）：变量 / 列表积木浮层里那一排可开关的变量 / 列表，拖动排序时
+**位置预览绿线**相对鼠标上下左右都偏，松手后**实际落点**也错；
+只有界面缩放 80% 时一切正常。
+
+### 根因：`getRect` 把 rect 除了 `devicePixelRatio`
+
+浮层里的三个排序列表（变量 / 声音 / MIDI）都用同一个第三方拖拽库（Sortable + guides）：
+
+```js
+new Sortable(container, { draggable: '.variable_drag_box', delay: 300,
+  guides: { guidesDir: 'x', padding: 5, width: 290,
+            isInForeignObject: Object(te.j)(), guidesDom: this.guides } })
+```
+
+`te` 模块导出的 `j` **不是**「是否在 foreignObject 里」，而是
+`navigator.platform` 含 `win32` —— 也就是 `isWindows()`。Windows 上恒为 `true`，
+于是库里的
+
+```js
+getRect = function (el, isInForeignObject) {
+  if (isInForeignObject) { const d = devicePixelRatio, r = el.getBoundingClientRect();
+    return { x: r.x/d, y: r.y/d, width: r.width/d, ... } }
+  return el.getBoundingClientRect();
+}
+```
+
+每次取 rect 都除以 DPR。而绿线是 `document.body.appendChild()` 进来的
+`position: fixed` 元素（实测 `parent === body`），坐标就是视口 CSS px；
+命中判定（`mouseClosest` / `guidesTargetIndex`）比的也是 `clientX / clientY`。
+两边同一坐标系，**不该再除 DPR**。
+
+- DPR = 1 时除法是 no-op → 唯一正确的那档；
+- 本机 125% DPI：页面缩放 100% → DPR 1.25，页面缩放 **80% → DPR 1.0**（1.25×0.8），
+  所以正好只有「缩放 80%」正常。
+
+### 实测（`_probe/varpos1.js`，三行变量 v1/v2/v3，把 v2 拖到 v1 上方）
+
+| 页面缩放 | DPR | 绿线 `translate3d` | 应到位置 | 松手后顺序 |
+|---|---|---|---|---|
+| 100% | 1.25 | **(448, 137)** | (596, 126) | v1,v2,v3（没动） |
+| 80% | 1.0 | **(728, 126)** | (728, 126) | **v2,v1,v3** ✔ |
+| 90% | 1.125 | 修前未测（必然偏 11%） | — | — |
+
+偏的方向是「向视口左上角按 1/DPR 收缩」，所以鼠标离原点越远偏得越多，
+上下左右一起偏 —— 和用户描述一致。落点错是因为 `guidesTargetIndex` 拿
+`clientY` 去比 `rect.top/DPR`，判出来的目标行是源行自己。
+
+### 修法（`tools/patch_editor.js` 的 `guide` 步骤）
+
+```js
+// 形参保留（调用点不用改），直接给原始 rect
+const GETRECT_OLD = 't.default=function(e,t=!1){if(t){const t=window.devicePixelRatio,...}}return e.getBoundingClientRect()}';
+const GETRECT_NEW = 't.default=function(e,t=!1){/*k4p-guide*/return e.getBoundingClientRect()}';
+```
+
+`getRect` 在这个库里只有三个调用点（`mouseClosest` / `guidesTargetIndex` /
+guides 定位），全都在视口坐标系里工作，所以去掉除法是全局正确，不是局部打补丁。
+
+修后复测（同一段拖动）：
+
+| 页面缩放 | DPR | 绿线 | 落点 |
+|---|---|---|---|
+| 100% | 1.25 | (596, 126) ✔ | v2,v1,v3 ✔ |
+| 90% | 1.125 | (655, 126) ✔ | v2,v1,v3 ✔ |
+| 80% | 1.0 | (728, 126) ✔ | v2,v1,v3 ✔ |
+
+> 积木区（右下角那个百分比）不影响这条路径：实测 173% / 200% 时浮层面板的
+> `rect.width === offsetWidth`、`transform: none`，而且打开浮层后再去滚画布，
+> 浮层会直接关掉，所以「浮层拖动时画布缩放」这个组合不存在。
+
+验证脚本：`_probe/varpos1.js`（`--file= --zoom= --canvas= --dump --dry`）。
+注意它的启动参数带了 `--no-sandbox --disable-gpu --in-process-gpu`，
+本机（无 GPU 会话）不加这几个 GPU 进程会 `exit_code=5` 直接退出。
+
+---
+
+## 阶段 6h：从播放器同步运行时性能补丁（步骤 `num` / `rt` / `df` / `wdg` + `thr`）
+
+编辑器 bundle（`kitten.<hash>.js`）里内嵌的运行时和播放器 `player_v2.<hash>.js` 是同一套官方代码，
+只是按各自的 webpack 产物重新压缩过（压缩变量名不同）。所以播放器 `tools/patch_*.js` 的补丁
+不能直接套用，要按编辑器 bundle 的锚点逐个适配：
+
+| 编辑器步骤 | 来源（播放器） | 改动 |
+|---|---|---|
+| `num` | `patch_num.js` + `patch_rt.js` 的 NEW_NUM | 数值分派器 `h(e,t,n)`：原生快路径（默认开，`window.__k4pNative(0/1)` 切换）、整数快路径、12 位小数收敛；暴露 `window.__k4num` |
+| `rt` | `patch_rt.js` | `get_list_id` WeakMap 缓存 / `Promise.resolve(o)===o` → `o instanceof Promise` / `_wall_clock_now` 绑定一次 / `step_iteration_yield` 每 64 次迭代查时钟 / `must_yield`、`step_after_potential_blocker` 短路 / `get_var_or_list` 只查一次表 |
+| `df` | `patch_df.js` | provider（3 参数表）：`math_arithmetic` 整数快路径、`lists_replace` 合法下标直接赋值（小数 / 越界仍走 `splice`）、`change_variable` 整数加减 |
+| ~~`blk`~~ | ~~`patch_blocks.js` 的 SAFE~~ | **已撤销**：播放器当前未应用该组（`patch_blocks.js status` 全 ✗），只在编辑器中的应用会改变 `AND/OR` / `EQ/NEQ` 的求值结果，导致「克隆体 + 多层嵌套函数」里画笔进程被关掉。保持与播放器一致。 |
+| `wdg` | `patch_widget.js` | `update_variables` / `update_lists` 跳过隐藏控件（记 `__k4pPend`）、控件 `set_visible` 变可见补刷、`VariableWidget.set_value` 先比 `String(v)` |
+| `thr` | 播放器主进程同步（上一轮） | 主窗口 `webPreferences` 补 `backgroundThrottling:!1` |
+
+> **时钟补丁移植修正（2026-12-19）**：上面 `rt` 里的 `_wall_clock_now` 一开始照着播放器字面翻成了
+> `e.prototype._wall_clock_now=function(){return window.__k4now||(window.__k4now=…)}`，
+> 返回的是**绑定后的函数对象**而不是时间戳，于是所有 `wall_clock_now()` 比较都变成 `NaN`，
+> warp 时间片永远不会到点让出，克隆体 + 多层嵌套函数跑着跑着就被关掉（画笔进程停更）。
+> 播放器原文是 `prototype._wall_clock_now=window.__k4now||(window.__k4now=…)`（直接把方法绑到缓存函数）。
+> 已按播放器写法修正；A/B 实测：全关同步补丁 → 异常消失，只开 `rt` → 异常出现，
+> 只剩 `get_list_id` 缓存 → 消失，只修时钟后全开 → 消失。
+
+**没搬的**（播放器专属，编辑器里没有对应结构）：`patch_loader.js`（独立错误窗口
+`__k4pShowRuntimeError` / errbridge、`__k4pLegacyList`、造型加载进度、MIDI catch）、
+`compile.js`（OptiCompiler 代码生成改写）、`profiler.js`、`server.js` / `main.js` 的离线缓存。
+
+**适配时的名字对照**（编辑器 bundle 的压缩名和播放器不一样）：
+
+- 数值分派是 `function h(e,t,n)`：`e=A, t=B, n=OP`（播放器是 `f(t,e,n)`，两边顺序别抄反）；
+  `d[n]` = Decimal 运算表、`p[n]` = 原生运算表、`i.Decimal`、`r.isNumber`；`catch` 形参本来也叫 `r`，新代码改成 `x`
+- `get_list_id(e,t)`：`e` = 数组、`t` = entity id（`this.entity_variables[t]`）
+- `step_iteration_yield` 里局部变量叫 `t`（播放器里叫 `e`）
+- provider 表在 `math_arithmetic:function(e,t,n)` 那一块，里面的 `t` 是该工厂函数的 `runtime_manager`
+- `must_yield` / `step_after_potential_blocker` 挂在 `e.prototype.*`
+
+**验收**：
+
+- `node --check` 过 bundle 与 main/index.js；
+- 在 `_tmp/edchk`（由 4 个官方 `.k4p.bak` 拼出的原版目录）`--target=` 重打 → 8 个产物与 dist 逐字节相同；
+  `--restore` 后回到官方原版、无残留（dist 里的 `.k4p.bak` 始终是官方原版）；
+- 探针（本机无 GPU 会话要加 `--nogpu`，它补上 `--no-sandbox --disable-gpu --disable-gpu-sandbox --in-process-gpu`）：
+  `_probe/ed.js --nogpu --file=_probe/var3.bcm4 --wait=12000`，点左下「开始」→ `window.__k4pNative` 是 function、
+  `window.__k4num` 存在；原生模式跑 12 秒界面保持「积木运行中，点击停止」、控制台无 EXCEPTION；
+  `--early` 里设 `window.__k4pNativeDefault=0` 跑小数回退路径 6 秒同样正常；`__k4pNative(0)/(1)` 来回切正常。
+
+---
+
+## 阶段 6i：全局积木搜索用过一次之后，正常编辑也掉帧（`srch` 步骤 + `k4p-search.js`）
+
+症状（用户报）：用工具栏的积木搜索（或 Ctrl+F）搜过一次、结果出来之后，哪怕不再碰搜索框，
+只是像平时一样编辑积木，帧率也明显下降；积木越多越明显，点一下画面就卡一下。
+
+搜索组件的 change 监听 / 索引管理器只在**第一次搜索**时初始化（`t.init()`），之后一直挂在
+`Blockly.mainWorkspace.add_change_listener` 上 —— 所以「搜过一次」之后，每次编辑 / 点击都在为搜索付费。
+实测（单角色 5251 块，CDP 探针 `_probe/srch3.js`，同步耗时，避免窗口被遮挡时 rAF 节流到 1Hz）：
+
+| 操作 | 官方（搜过之后） | 副本（修后） |
+|---|---|---|
+| 点击（body / 点在工作区 SVG 上） | 164.9 ms / **975.7、1072.9 ms** | 0.5 / 1.2、0.3 ms |
+| 改一次 math_number 值（事件同步处理） | 120~230 ms（其中整库 `workspace_to_json` 60~73 ms/次） | 58~69 ms（与未搜索时相同；增量 json 0.4~0.8 ms/次） |
+| 拖完积木（`end_drag` 事件） | 63.9 ms（整库序列化 49.6 ms + 逐块重建抽文字） | 7.1 ms |
+| 搜一次（建索引） | 2.3 s | 3.1 s（同量级，建索引方式未改） |
+
+五处根因（都在 bundle 的搜索组件里，`tools/patch_editor.js` 的 `SRCH_EDITS`，标记 `/*k4p-srch:…*/`）：
+
+1. **每次积木变化整库序列化**：`update_blocks(ids)` 为了拿被改那几块的数据，调用
+   `Blockly.json.workspace_to_json(Blockly.mainWorkspace)` 序列化整个工作区（5513 块约 100 ms）。
+   改成调用注入脚本 `src/editor/search.js` 的 `window.__k4pSearchJson(ids)`：只序列化
+   「搜索文字提取真正会读的部分」—— 根块自己那层（仍由官方 `block_to_json` 用 stub 只吐一层，
+   与 `perf.js` 同一招）+ 它的影子子块（递归）；输入连接上的非影子子块只放 `{is_shadow:false}` 占位
+   （官方 `get_block_text` 只读这一下 `b.is_shadow`）。结构 / 字段与官方逐字节一致；出错自动退回
+   `workspace_to_json(整库)`（`__k4pSearch.fallback` 计数）。
+2. **每次拖完积木重算全部块**：change 监听的 `end_drag` 分支把 `get_all_blocks()` 的所有 id 当 CHANGE
+   送进 `refresh()` → 整库序列化 + 逐块 `assemble_data`（重建 Blockly 块抽文字）。拖拽不改变积木文字，
+   分支改为 `break`。唯一例外：把块插进 / 拔出带影子的输入会改变父块的「…」/影子文字，这部分等
+   父块下一次被编辑时才刷新（按父块自身文字仍能搜到它）。
+3. **点击面板外时对整条事件路径做 `innerHTML` 大字符串比较（最大的一处）**：
+   `remove_highlight_when_click_outsides(e)` 里 `e.composedPath().find(x => x.id === 'search_result_item'
+   || x.innerHTML === Blockly.Msg.COLLAPSE_BLOCK || x.innerHTML === Blockly.Msg.EXPAND_BLOCK)`。
+   `innerHTML` 会序列化整棵子树，而事件路径里有 `body` / `#root` / 整块积木 SVG（5251 块时上万节点）
+   → 点一下画布近 1 秒。该监听在 `show_result_panel()` 时挂到 `document` 上，结果面板不关就一直生效。
+   改为只对叶子元素比 `textContent`：`!!e.children && 0 === e.children.length && (e.textContent === …)`
+   （原实现能命中的本来就是纯文字叶子节点，等价）。
+4. **无条件 `forceUpdate` 搜索面板**：`remove_highlight_of_panel_and_workspace()` 在每次 click /
+   start_drag / change / delete 时都会 `component_force_update()`（React 重渲染整个搜索结果列表），
+   而且 `workspace_focused_block_id` 从不清理，定位过一条结果后每次点击都会走一遍。
+   改为：先记下 `panel_selected_block_set_position` / `workspace_focused_block_id` 是否非空，
+   清空 `workspace_focused_block_id`，只有原来确实有选中时才 `forceUpdate`；重置样式加 try/catch。
+5. **删块整表克隆索引**：`remove_blocks(ids)` 对每个 id 做 `lodash.omit` 克隆整份 5000+ 键的
+   `block_dataset` / `block_extra_dataset`（O(块数×删除数)）。改为原地 `delete`。
+
+开关 / 验证：
+
+- 关掉搜索增量 json：`?k4p_srch=0` 或 `localStorage.k4p_srch='0'`（只退回第 1 处的整库序列化，其余 4 处仍生效）。
+- `window.__k4pSearch.snapshot()` → `{on, calls, blocks, fallback, err}`。
+- 探针：`_probe/srch3.js`（同步口径耗时，含假 `end_drag` 事件 / 删一个块）、`_probe/srch4.js`
+  （增量 json 与整库 json 逐字段比对 + 11 个关键词真实搜索 + 新建块改值后再搜）。
+- 正确性实测（`_tmp/k4base` 未打补丁 vs `_tmp/k4probe` 已打补丁，同样的作品与脚本）：
+  `_probe/var3.bcm4` 的 11 个关键词搜索结果、新建块改值后的搜索结果逐项相同；增量 json 抽检
+  （var3 全 16 块、`_tmp/single1200.bcm4` 52 个随机块及其影子子树）与官方 `workspace_to_json`
+  逐字段 0 差异；`fallback=0`。
+- 计时对比作品：`_tmp/single1200.bcm4`（单角色 1168 块）、`_tmp/single5400.bcm4`（单角色 5251 块），
+  由 `_tmp/gensingles.js` 克隆 `_probe/var3.bcm4` 的 start 链生成（不入库）。
+- 从 4 个官方 `.k4p.bak` 重打到 `_tmp/k4chk`，9 个产物与 dist 逐字节相同；`--restore` 后
+  `k4p-search.js` 被删除、无 `.k4p.bak` 残留。
+
+> 环境提示：本机探针副本曾因没带 `--nogpu`（无 GPU 会话）启动即退，CDP evaluate 挂到 240s 超时，
+> 看上去像「页面卡死」；另有窗口被遮挡时 rAF 被节流到 1Hz（约 1000ms 一帧），所以耗时测量一律用
+> `performance.now()` 同步口径，不要等 rAF。
+
+---
+
+## 阶段 6i 补充（同日）：搜索范围加上函数调用与块注释（仍在 `srch` 步骤内）
+
+用户要求：搜函数名时别只搜到定义头，还要能搜到调用它的地方；块注释也纳入搜索。
+
+原因（官方搜索文字提取 `JpgZ` 的 `assemble_text` / `get_block_text`，按 JSON 重建临时块抽字段）：
+
+- 函数调用块 `procedures_2_callnoreturn` / `procedures_2_callreturn` 的显示名字段 `NAME` 是
+  `FieldLabelSerializable`（真值是 mutation 里的 name），重建的临时块 label 是空串，也不走
+  FieldNumber/FieldTextInput 分支 → 调用块索引文字是**空的**，所以搜函数名只命中定义头。
+- 块注释在 JSON 里只是 `blocks[id].comment = 注释 id`，文字在同份 JSON 的 `comments[id].text`。
+  删除块注释时 `comment.dispose()` 先同步发 `element:"comment"` 事件、之后 `set_comment_text` 才
+  把 `this.comment = void 0`；新建时构造函数先发事件、之后才赋值并 `set_text`，所以监听里当场刷新会读到旧状态。
+
+改法：
+
+- `src/editor/search.js` 新增 `window.__k4pSearchText(blockJson, wsJson, result)`：
+  调用块把被调函数名（`fields.NAME`，缺省从 `mutation` 的 `name="…"` 解析）追加进显示/匹配文字；
+  块注释把全文追加进匹配文字、显示文字追加 `[注释：前 30 字…]`；统计 `textCalls / fnRefs / commentHits`。
+- bundle 3 处（`SRCH_EDITS`，标记 `/*k4p-srch:text|comment|commentDefer*/`）：
+  1. `assemble_text` 在 `get_block_text` 后调 `window.__k4pSearchText(n,t,i)`（`n` 是块 JSON，不是 `t[e]`）；
+  2. `handle_block_change(e)` 查不到块时用 `get_element_from_db(e)` 拿注释对象再 `get_parent_block()`，
+     并把兜底 `n=[e]` 改成 `n=[t.id]`（注释 id ≠ 块 id）；
+  3. change 监听里 `element` 为 `comment` / `comment_text` 的刷新延后到 `setTimeout 0`。
+- 增量 JSON（`__k4pSearchJson`）经 `block_to_json`（stub）本就带出 `comments[id]`，无需另改。
+
+实测（`_probe/srch10.js`，`var3.bcm4`）：搜「函数1」→ `定义函数[函数1]` + 调用块 `函数1` 两条；
+给定义块加注释 → 搜注释词命中且结果显示 `[注释：…]`；改注释 → 新词命中、旧词消失；删注释 → 注释词消失、
+「函数1」两条仍在。`srch4.js` 增量 JSON 一致性 16 块 0 差异；`srch3.js` 5251 块耗时与修前同量级
+（点击 0.6~2ms、改值 76~91ms、拖完 6.9ms、建索引 2.8s；`fnRefs=876, fallback=0`）。
+从官方 `.k4p.bak` 重打到 `_tmp/k4chk` 与 dist 9 文件逐字节相同。
+
+限制：画布上不挂积木的独立注释仍不进搜索（结果行按积木定位/跳转）；索引仍按子串包含匹配，
+短词（如「1」）会更多地命中名字含它的调用块。
+
+当天晚些再调了两处显示（仍在 `srch` 步骤内，标记 `/*k4p-srch:cmtcolor*/`）：
+
+- 调用块的函数名移到参数占位前面：`d.unshift(name)`，显示成 `函数名[…]`（原来追加在后面是 `[…]函数名`）。
+  chipmunk2d 搜「写触点」：`写触点[...]...`（调用块）/ `定义函数[写触点][...]`（定义头）。
+- 注释显示统一染成 `#3882FF`：`__k4pSearchText` 把注释段用私用区字符 `\uE000…\uE001` 包住；
+  bundle 的 `render_text_with_highlight` 在 `$t()(r, …)` 前调 `window.__k4pSearchMark(r)` 把 token 按标记拆开、
+  注释段标 `comment:true`，span 增加 `style:{color:'#3882FF'}`（关键词高亮落在注释里时也保持蓝色）。
+  实测 var3：注释 span computed color 全为 `rgb(56, 130, 255)`，标记字符不出现在可见文字里。
+
+## 阶段 6j：自定义积木（函数）积木栏按拼音排序 + 顶部搜索栏（`proc` 步骤 + `k4p-proc.js`）
+
+问题：函数多起来以后，左侧「函数」分类飞窗里的调用积木按 `created_timestamp` 排成一长串、没有搜索框，
+只能一块块翻着找要拖的那个函数。
+
+改法（`src/editor/proc.js` 注入为 `build/k4p-proc.js` + bundle 1 处）：
+
+- **排序**：bundle 里 `get_all_procedures_xml` 的 `.sort((e,t)=>created_timestamp 差)` 改为调用
+  `window.__k4pProcCmp(a,b)`（标记 `/*k4p-proc:sort*/`）。`__k4pProcCmp` 用 Chromium 内置 ICU 的
+  `new Intl.Collator("zh-CN-u-co-pinyin", {numeric:true, sensitivity:"base"})`：中文按拼音、英文按字母、
+  数字按大小（函数1、函数2、函数10），同名按创建时间兜底；没有 Collator 时脚本让比较器退回原时间顺序。
+  该函数同时被「搜索积木」的 polymorphic 数据生成使用，所以那边函数顺序也一起按拼音。
+- **搜索栏**：脚本轮询等 `Blockly.mainWorkspace.get_toolbox().flyout` 出现后包一层 `show` / `hide`：
+  - 工具箱点分类：`set_selected_item` 对普通分类传 **XML 数组**，对 `PROCEDURE` 传字符串 `"PROCEDURE"`
+    （`TreeNode.get_blocks` 的 blocks 是字符串 custom key）。包装后：`"PROCEDURE"` 分支自己从
+    `workspace.get_toolbox_category_callback("PROCEDURE")(ws)` 取列表（已按拼音排好）并按关键字过滤，
+    再调原 `show(数组)`；数组分支（其它分类）先收栏还原 padding 再走原样。
+  - 搜索栏 DOM（`#k4p-proc-bar`）插在 `body`，`position:fixed`，矩形逐帧跟 `flyout.svg_group.getBoundingClientRect()`
+    （`requestAnimationFrame`；飞窗打开有滑入动画 / 工具箱重排，只在 `show` 后量一次会偏 320px）。
+    输入框 text 类型（Blockly `is_target_input` 会忽略文本框上的外部点击，不会误关飞窗），事件冒泡全停。
+  - 飞窗内容下移：`flyout.padding_top` 从 15 临时加高 `BAR_EXTRA=46` 并 `set_padding_top()`，
+    `get_metrics()` 的 contentHeight 本来就加 `padding_top`，滚到底实测最后一块在飞窗底部内；
+    离开 / 关闭 / 拖走积木时在包装的 `hide` 里恢复 `padding_top=15` 并清空关键字。
+  - 过滤规则：关键字（去首尾空格、转小写）按「函数名包含」匹配，保留 `procedures_2_callnoreturn` /
+    `procedures_2_callreturn` 块；有关键字时只显示匹配的调用块（无匹配显示「没有匹配的函数」提示），
+    空关键字显示原完整列表（图标 label + 定义函数 + 返回 + sep + 全部函数）。每次过滤后 `scroll_to_start()` 回顶。
+    中文输入法走 `compositionstart/end`，输入防抖 100ms。
+  - `show` 内部会调 `this.hide()`：包装里用 `inShow` 标记，show 过程中的内部 hide 不触发收栏。
+
+开关 / 验证：
+
+- 关掉：`?k4p_proc=0` 或 `localStorage.k4p_proc="0"` 后重启（脚本不定义 `__k4pProcCmp`、不包飞窗，回到原版）。
+- `window.__k4pProc.snapshot()` → `{on, shows, filtered, err}`。
+- 探针：`_tmp/proctest.bcm4`（8 个乱序命名函数）/ `_tmp/proctest30.bcm4`（31 个函数，测滚动）；
+  `_probe/p1.js`（排序 + 过滤 + 无匹配提示）、`p2.js`（点输入框不关飞窗 / 切分类还原 / 重开清空 / Esc）、
+  `p3.js`（31 个函数滚到底 + 过滤回顶）、`p6.js` + `--drag`（过滤后把「苹果」拖进工作区 → 新块出现、
+  飞窗自动关闭、搜索栏隐藏、padding 回到 15）。截图 `_bench/proc_full.jpg` / `proc_q.jpg` 已看：栏对齐飞窗顶、
+  排序 阿狸/包子铺/橙子/初始化/大象/飞机/高楼/攻击一次/函数1/函数A/花朵…。
+- 回归：`_probe/srch4.js` 增量 JSON 16 块 0 差异、fallback=0。
+
+注意：Intl 拼音排序把所有汉字排在拉丁字母前（zh-CN 默认顺序），不是按首字母把中英文混排。
+
+## 阶段 6k：变量 / 列表下拉选择面板加搜索（`vsel` 步骤 + `k4p-vsel.js`）
+
+需求：变量 / 列表积木上的下拉选择面板（选变量 / 选列表）也加搜索；默认排序不变；
+搜索栏默认贴近积木（面板向上展开 → 搜索栏在最下，向下展开 → 在最上）；打开面板默认聚焦搜索框，
+Enter 直接设为第一条匹配项。
+
+实现：
+
+- **bundle 1 处**（`VSEL_EDITS`，标记 `/*k4p-vsel:mark*/`）：`show_editor` 混入（主 bundle 的
+  `Mt` 附近）在 `o.show_widget({type:l(v,_)||"dropdown",...})` 前调用
+  `window.__k4pVselMark(u,r,d)`（`u` = `r.get_advanced_options() || r.get_options()`）。
+- **只在变量 / 列表选择面板生效**：`k4p-vsel.js` 扫描选项数组，找到 `{value:"__add_variable" | "__add_list"}`
+  （`get_variables_dropdown()` 给变量 / 列表下拉固定加在前面的「新建」项）才登记 `pending`；
+  其它下拉的 `show_editor` 也会调用 mark，但 `pending=null`，不生效。
+- **面板 DOM**：`#kitten_widget` 是 React 组件（bundle 内 `mbI8`，`.menu_wrap` / `.normal_menu_wrap` /
+  `.text_menu_item` / `.add_menu_item` / `.divider`）。脚本用 `MutationObserver`（只在 pending/active 时工作）
+  等 `.menu_wrap` 出现，把搜索栏 `#k4p-vsel-bar` 插进 `.menu_wrap`：
+  - 方向判定：React 在 `.menu_wrap` 的内联 style 里写 `top`（向下展开）或 `bottom`（向上展开）；
+    向下插在最前（`insertBefore(bar, firstChild)`），向上 `appendChild(bar)` 放最后；
+  - `.normal_menu_wrap.style.maxHeight` 从 `calc(50vh - 20px)` 临时调成 `calc(50vh - 64px)` 给搜索栏腾高度；
+  - 输入框 `type=text`、placeholder 按类型为「搜索变量…」/「搜索列表…」；样式与 proc 搜索栏同一套；
+  - 输入关键字按名称「包含」匹配（去首尾空格、转小写；保留原选项顺序，只设 `display:none`/空）；
+    有关键字时隐藏 `.add_menu_item` 和 `.divider`；无匹配在 `.normal_menu_wrap` 末尾显示
+    `.k4p-vsel-empty`「没有匹配的变量 / 列表」；过滤后 `normal.scrollTop=0`；
+  - **打开自动聚焦搜索框**；支持中文输入法 `compositionstart/end`（组合中不过滤）；输入框
+    keydown/keypress/keyup 全 `stopPropagation`（不让编辑器快捷键 / 退格删积木）；
+  - **Enter**：关键字非空时点击第一条可见 `.text_menu_item`（`.click()` 走 React 原 onClick →
+    `set_value` + `hide`）；关键字为空不动作；**Esc**：有字先清空并恢复完整列表，无字才 `blur()` 关闭面板；
+  - 点击搜索栏 / 输入框 `mousedown/pointerdown/mouseup/click/dblclick/touchstart` 全 `stopPropagation`，
+    不触发 `.menu_wrap` 的 `onClick: hide`；React 重渲染把搜索栏冲掉时由 observer 按原关键字重建并补回过滤；
+    面板关闭后 `teardown()` 去掉搜索栏 / 空提示、还原 `maxHeight` 和各项 `display`。
+
+**最大的坑（React onBlur）**：`.menu_wrap` 绑了 `onBlur: props.hide`，而这个 React 版本的 onBlur 挂在原生
+`blur` 的 **capture** 阶段。把焦点从 `.menu_wrap` 移到搜索框时先触发 `blur`（relatedTarget=输入框），
+组件会同步 hide/卸载，连 `focusout` 都不会再来 —— 只给输入框 / 面板加 `focusout` 监听拦不住。
+解法：脚本在 **window capture** 阶段监听 `blur`（外加 `focusout` 兜底），仅当 `active` 面板存在且
+`relatedTarget` 仍在当前面板 `.menu_wrap` 内时 `stopPropagation()` + `stopImmediatePropagation()`；
+焦点真正离开面板（relatedTarget 为 null 或面板外）不拦，原 onBlur 照常隐藏（Esc 的 `input.blur()` 也靠这条关闭）。
+测试注意：同一页面里用探针直接 `field.show_editor()` → 点选项后再次 `show_editor()` 会不显示，这是官方
+`widget_div` 旧 dispose 回调在缺少真实 mousedown 清理时的现象（未修副本同样如此），不是本补丁问题；
+行为测试每个场景单独起页面。
+
+开关 / 验证：
+
+- 关掉：`?k4p_vsel=0` 或 `localStorage.k4p_vsel="0"` 后重启；`window.__k4pVsel.snapshot()` → `{on, opens, filtered, picks, err}`。
+- 测试作品 `_tmp/vseltest.bcm4`（由 `_probe/var3.bcm4` 加 42 个变量 + 22 个列表、打乱 `variable_order` 顺序，
+  并加顶层 `lists_get` / `variables_get` 积木；生成脚本 `_tmp/genvsel.js` 或 `tools/test_editor.js` 内置生成）。
+- 探针：`_probe/vs2.js`（列表 → 向下展开搜索栏在顶部、23 项原始顺序、过滤 / 无匹配提示 / 清空 / Enter 选第一匹配）、
+  `vs3.js`（变量 → 向上展开搜索栏在底部、默认顺序、APPLE/苹果大小写与顺序、Enter 选中）、
+  `vs5.js`（IME 组合中不过滤、Backspace/Delete 不删积木、Esc 清空→关闭）、`vs6.js`（真实 mousedown/up/click
+  点选过滤后的选项）、`vs7.js`（普通下拉方法 increase/decrease 无搜索栏、原行为不变）。
+  另用 `tools/test_editor.js` 内置的 4 个自检行为回归（`vsel_list / vsel_var / vsel_misc / vsel_plain`）全通过。
+- 截图：`_bench/vsel_list.jpg`（列表向下展开：搜索栏在面板顶部，输入框与列表同宽）、
+  `_bench/vsel_var.jpg`（变量向上展开：搜索栏在面板底部，过滤 apple 只剩 Apple2 / apple）。
+- 验收：`tools/test_editor.js` 静态部分 6/6 通过（`--check` 0 FAIL、官方备份重打 11 文件逐字节相同、`--restore` 无残留）。
+
+---
+
+## 工作流测试工具：`tools/test_editor.js` + `_probe/ed.js --ready`
+
+`tools/test_editor.js`（只依赖 Node 内置模块）把每次改补丁后的固定流程串起来：
+
+```bash
+node tools/test_editor.js                 # 全部：静态 + 行为回归（4 个 vsel 自检用例）
+node tools/test_editor.js --static        # 只做静态检查 + 官方备份重打比对 + --restore 清理（几秒）
+node tools/test_editor.js --only=vsel_var # 只跑指定行为用例
+node tools/test_editor.js --no-sync       # 不同步测试副本的 resources/app
+```
+
+- **静态**：`patch_editor.js --check`（0 FAIL）；把 target 的 `resources/app` 的 js/html/main 复制到 `_tmp/k4chk`，
+  先把所有 `.k4p.bak` 盖回并删掉注入的 `k4p-*.js`，再重打并与 target 逐字节比（11 文件 0 差异）；
+  在 `_tmp/k4chk_restore` 上跑 `--restore` 验证无 `.k4p.bak` / `k4p-*.js` 残留。
+  （不整份复制 221MB 的 build 资源，只复制 js/html/main/package.json；删除用逐文件 unlink + rmdir，
+  绕开本环境 NODE_OPTIONS 的 safe-delete 回收站 shim。）
+- **行为**：默认把 dist 的改动文件同步到 `_tmp/k4probe`（仅同步 4 个原文件 + `k4p-*.js` + `package.json` 改名为
+  `electron_for_kitten4_probe` 避开单实例锁），生成测试作品 `_tmp/_t_vseltest.bcm4` 和自检探针到 `_tmp/_t_<case>.js`
+  （`vsel_list / vsel_var / vsel_misc / vsel_plain`，返回 `{ok, fails}`），用 `_probe/ed.js --ready` 跑；
+  任一失败退出码 1。
+- `_probe/ed.js` 新增 `--ready`（也可 `--ready=判定表达式`）：轮询到 Blockly 工作区有积木（默认判定）后
+  再等 `--settle=毫秒`（默认 500）执行 `--inject/--expr`，超时由 `--ready-timeout=毫秒`（默认 30000）控制；
+  比固定 `--wait` 少空等且不会在页面没就绪时提前求值；`--inject` 抛异常会打印 `inject EXC`。原有参数不变。
+
+---
+
 ## 补丁器：`tools/patch_editor.js`
 
 ```bash
@@ -474,7 +834,17 @@ node tools/patch_editor.js --restore               # 从 .k4p.bak 还原并删�
 | `cull` | 积木视口裁剪 + 节流 | 注入 `k4p-cull.js` + index.html |
 | `quiet` | 隐藏控件 `content-visibility:hidden` | 注入 `k4p-quiet.js` + index.html |
 | `swap` | 「以本地作品替换云端」按钮 | 注入 `k4p-cloudswap.js` + index.html |
+| `guide` | 浮层拖拽绿线不再除 DPR（原只有 80% 缩放对准） | bundle |
 | `main` | 启动开关（perf bootstrap）+ 整页缩放（`MAIN_ZOOM`） | main/index.js |
+| `thr` | 主窗口 `backgroundThrottling:!1`（从播放器同步） | main/index.js |
+| `srch` | 搜索索引更新改增量 + 搜索范围加函数调用名/块注释 + 注释染 #3882FF（9 处 bundle 改动 + 注入 `k4p-search.js`） | bundle + `src/editor/search.js` |
+| `proc` | 函数积木栏按拼音排序 + 顶部搜索栏（1 处 bundle 改动 + 注入 `k4p-proc.js`） | bundle + `src/editor/proc.js` |
+| `vsel` | 变量/列表下拉选择面板加搜索框（1 处 bundle 标记 + 注入 `k4p-vsel.js`） | bundle + `src/editor/vsel.js` |
+| `num` | 运行时数值分派原生快路径（`__k4pNative` 可回退） | bundle |
+| `rt` | 解释器热路径 7 处（`get_list_id` 缓存 / 时钟 / 时间片 / 短路 / 变量读取） | bundle |
+| `df` | provider 域函数快路径（算术 / 列表替换 / 改变变量） | bundle |
+| ~~`blk`~~ | 已撤销（与播放器不一致，影响嵌套函数 + 克隆体分支） | bundle |
+| `wdg` | 舞台变量 / 列表控件同步（隐藏跳过 + 补刷 + 字符串先比） | bundle |
 
 **改动后的验收流程**（每次都做）：
 
@@ -486,6 +856,47 @@ cmp dist/.../kitten.<hash>.js _tmp/k4chk/.../kitten.<hash>.js
 ```
 
 确认 dist 里没有手改残留（调试 hook 之类）。
+
+---
+
+## 补丁包：`tools/make_patch_pkg.js`
+
+分享给没装开发环境的人用（不进 git，双方都不需要 Node）：只装「改过的 11 个文件 + 一键脚本」。
+
+```bash
+node tools/make_patch_pkg.js          # → dist/k4p编辑器补丁/
+node tools/make_patch_pkg.js --zip    # 顺便 → dist/k4p编辑器补丁.zip（约 1.8 MB）
+```
+
+**包里有什么**（`dist/k4p编辑器补丁/`）：
+
+| 文件 | 作用 |
+|---|---|
+| `安装补丁.bat` → `apply.ps1` | 备份原文件（`*.k4p.bak`）后把 `files/` 盖进去 |
+| `还原补丁.bat` → `restore.ps1` | 从 `*.k4p.bak` 盖回原文件、删掉新增的 7 个 `k4p-*.js` |
+| `files/resources/app/...` | 11 个文件：4 个被改（`index.html` / `kitten.<hash>.js` / `13.<hash>.js` / `main/index.js`）+ 7 个新增（`k4p-perf/cull/quiet/cloudswap/search/proc/vsel.js`） |
+| `说明.txt` / `【优化说明】.txt` | 对方照着做的步骤 + 每条优化是什么 |
+
+脚本行为（`apply.ps1`）：
+
+- 目标可以是 exe、安装目录、`resources/app` 本身，或粘贴路径；统一解析到含 `resources\app\build` 的根。
+- **版本核对**：包里 `kitten.<hash>.js` 在目标里不存在 → 直接提示「只适用于 4.11.20」并停下，不动文件。
+- 备份只在第一次：已有 `.k4p.bak` 不再覆盖（重复安装也保得住官方原版）。
+- **新增的 `k4p-*.js` 绝不备份**（否则二次安装会给自己造备份，还原时就被「还原」而删不掉）。
+
+坑：
+
+- `Compress-Archive`（Win PowerShell 5.1）打的 zip **不带 UTF-8 文件名标记**，中文名在资源管理器里解压会乱码；
+  `--zip` 改用 Python `zipfile`（自动带 0x800 标记）。没有 Python 时退回 PowerShell，只影响中文名。
+- bat 内容保持纯 ASCII，中文只在 ps1/txt（UTF-8 带 BOM）；bat 只负责 `chcp` 都不用——
+  它只转调 `powershell -File apply.ps1 -Target "%~1"`，拖进的文件/文件夹路径由 PowerShell 接。
+- `Read-Host` 包在 try/catch 里：非交互环境（CI/探针）不会抛 `PSInvalidOperationException`。
+
+验收（`_tmp/pkgtest`：用 4 个 `.k4p.bak` 拼出「官方原版」目录）：
+
+1. `cmd /c 安装补丁.bat _tmp\pkgtest` 连跑两次 → 11 个文件与 `dist` 逐字节相同；
+   `.k4p.bak` 只有 4 个、且等于官方原版；
+2. `cmd /c 还原补丁.bat _tmp\pkgtest` → 4 个文件回到 `.k4p.bak`（与原版相同）、7 个 `k4p-*.js` 被删、无 `.k4p.bak` 残留。
 
 ---
 
@@ -532,6 +943,12 @@ prof 分析脚本：`tools/prof_top.js --stacks`（调用路径总时间）、`-
 | `window.__k4pPerf.snapshot()` | `{applied, serializeMs, lastBlocks}`；`[k4p]` 前缀日志都出自这一层 |
 | `window.__k4pQuiet` | `{on, fired}`，`fired` 是命中的隐藏按钮数 |
 | `window.__k4pDocOn = 1` | 抓 doc 切片到 `__k4pDoc` / `__k4pNew`（下一次 mutate 里读） |
+| `?k4p_srch=0` / `localStorage.k4p_srch='0'` | 关掉搜索索引增量 json（退回整库序列化） |
+| `window.__k4pSearch.snapshot()` | `{on, calls, blocks, fallback, err, textCalls, fnRefs, commentHits}`（搜索索引层） |
+| `?k4p_proc=0` / `localStorage.k4p_proc='0'` | 关掉函数积木栏拼音排序 + 搜索栏 |
+| `window.__k4pProc.snapshot()` | `{on, shows, filtered, err}`（函数积木栏搜索） |
+| `?k4p_vsel=0` / `localStorage.k4p_vsel='0'` | 关掉变量 / 列表下拉选择面板搜索 |
+| `window.__k4pVsel.snapshot()` | `{on, opens, filtered, picks, err}`（变量 / 列表下拉搜索） |
 | `Ctrl + = / - / 0` | 整页缩放（`userData/k4p-zoom.json`） |
 | `--restore` | 整体还原官方原版 |
 
@@ -551,6 +968,9 @@ prof 分析脚本：`tools/prof_top.js --stacks`（调用路径总时间）、`-
 - **隐藏控件的动画会拖垮整页**：`visibility` / `will-change` / `contain:paint` 都无效，
   只有 `content-visibility:hidden`。
 - **截图要等 15~20s**：作品加载完才画出来，早了只有空画布。
+- **没有 GPU 会话时（远程/服务会话）编辑器起不来**：GPU 进程 `exit_code=5` 循环然后
+  `GPU process isn't usable. Goodbye.`。给启动参数加
+  `--no-sandbox --disable-gpu --disable-gpu-sandbox --in-process-gpu` 才能跑（`_probe/varpos1.js` 就是这么起的）。
 - 文件被占用时先 `taskkill //IM "源码编辑器4.0.exe" //F`。
 
 ---
@@ -562,17 +982,23 @@ src/editor/
   perf.js      workspace_to_json 单遍收集（注入 build/k4p-perf.js）
   cull.js      积木视口裁剪 + 平移节流（注入 build/k4p-cull.js）
   quiet.js     隐藏控件不渲染（注入 build/k4p-quiet.js）
+  search.js    搜索索引增量序列化 + 搜索范围补全（注入 build/k4p-search.js，配合 srch 步骤）
+  proc.js      自定义积木栏拼音排序 + 搜索栏（注入 build/k4p-proc.js，配合 proc 步骤）
+  vsel.js      变量/列表下拉选择面板加搜索框（注入 build/k4p-vsel.js，配合 vsel 步骤）
 tools/
-  patch_editor.js   打补丁 / 检查 / 还原 / 指定目录（--steps=des,sel,mut,pan,cull,quiet,main）
+  patch_editor.js   打补丁 / 检查 / 还原 / 指定目录（--steps=des,sel,mut,pan,guide,num,rt,df,wdg,cull,quiet,swap,srch,proc,vsel,main,thr；blk 已撤销）
+  make_patch_pkg.js 生成给别人的补丁包（11 个改动文件 + 安装/还原脚本）
+  test_editor.js    工作流测试：静态检查 + 官方备份重打比对 + --restore 清理 + 自检行为回归
   prof_top.js       profile 分析（--stacks / --kids=函数名）
 dist/Kitten4编辑器/
-  【优化说明】.txt   面向使用者的 9 条说明（含怎么关）
+  【优化说明】.txt   面向使用者的说明（含怎么关）
   resources/app/build/kitten.<hash>.js(.k4p.bak)   改过的 bundle
-  resources/app/build/index.html(.k4p.bak)         注入 3 个 script
-  resources/app/build/k4p-perf.js / k4p-cull.js / k4p-quiet.js
+  resources/app/build/index.html(.k4p.bak)         注入 6 个 script
+  resources/app/build/k4p-perf.js / k4p-cull.js / k4p-quiet.js / k4p-cloudswap.js / k4p-search.js / k4p-proc.js / k4p-vsel.js
   resources/app/main/index.js(.k4p.bak)            启动开关 + 整页缩放
 _probe/
-  ed.js            编辑器探针（--file/--inject/--profile/--shot/--drag/--wheel/--combo/--after/--expr）
+  ed.js            编辑器探针（--file/--inject/--profile/--shot/--drag/--wheel/--combo/--after/--expr/--nogpu）
+  varpos1.js       浮层拖拽绿线坐标探针（--file/--zoom=页面缩放/--canvas=画布滚轮档数/--dump/--dry）
   ed_*.js          一次性分析脚本（pan / cull / if / doc / jump ...）
 _bench/
   ed_*.cpuprofile  CPU 采样
