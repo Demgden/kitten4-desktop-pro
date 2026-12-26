@@ -33,6 +33,7 @@
  *      飞窗 show/hide 包一层：打开函数分类时顶部盖一个输入框凑高 padding_top，按函数名包含过滤
  *      （只显示匹配的调用块；空关键字时显示原完整列表），离开/关闭/拖走时收掉并还原
  *   11. bundle + index.html：变量/列表积木的变量/列表选择面板加搜索栏（k4p-vsel.js，vsel 步骤）
+ *   12. index.html：扩展积木区右侧/底部滚动条的抓取热区到屏幕边缘（k4p-sbar.js，sbar 步骤）
  *      —— bundle 的 show_editor 调 show_widget 前通知 __k4pVselMark（按选项里的 __add_variable/__add_list 标记
  *      认出变量/列表下拉）；脚本在面板贴近积木的一侧插入搜索框（向上展开→底部，向下展开→顶部），
  *      打开即聚焦，按名称包含过滤（原顺序不变），Enter 选第一匹配；「新建变量/列表」在搜索时隐藏
@@ -69,6 +70,7 @@ const MARK = {
   srch: './k4p-search.js',
   proc: './k4p-proc.js',
   vsel: './k4p-vsel.js',
+  sbar: './k4p-sbar.js',
   main: '/* k4p-perf-bootstrap',
 };
 
@@ -734,6 +736,7 @@ function main() {
   const srchDst = path.join(root, 'resources', 'app', 'build', 'k4p-search.js');
   const procDst = path.join(root, 'resources', 'app', 'build', 'k4p-proc.js');
   const vselDst = path.join(root, 'resources', 'app', 'build', 'k4p-vsel.js');
+  const sbarDst = path.join(root, 'resources', 'app', 'build', 'k4p-sbar.js');
 
   if (opt.restore) {
     for (const f of [bundle, html, mainJs, ...painterChunks].filter(Boolean)) {
@@ -746,6 +749,7 @@ function main() {
     if (fs.existsSync(srchDst)) fs.unlinkSync(srchDst);
     if (fs.existsSync(procDst)) fs.unlinkSync(procDst);
     if (fs.existsSync(vselDst)) fs.unlinkSync(vselDst);
+    if (fs.existsSync(sbarDst)) fs.unlinkSync(sbarDst);
     return;
   }
 
@@ -858,6 +862,8 @@ function main() {
   if (!opt.check && want('proc')) fs.copyFileSync(procSrc, procDst);
   const vselSrc = path.join(__dirname, '..', 'src', 'editor', 'vsel.js');
   if (!opt.check && want('vsel')) fs.copyFileSync(vselSrc, vselDst);
+  const sbarSrc = path.join(__dirname, '..', 'src', 'editor', 'sbar.js');
+  if (!opt.check && want('sbar')) fs.copyFileSync(sbarSrc, sbarDst);
   if (!opt.check && want('perf')) fs.copyFileSync(perfSrc, perfDst);
   if (!opt.check && want('cull')) fs.copyFileSync(cullSrc, cullDst);
   if (!opt.check && want('quiet')) fs.copyFileSync(quietSrc, quietDst);
@@ -966,6 +972,26 @@ function main() {
         }
         const m = s.match(/<script src="\.\/kitten\.[0-9a-f]+\.js"><\/script>/);
         return m ? s.replace(m[0], m[0] + '<script src="./k4p-vsel.js"></script>') : null;
+      },
+    },
+    {
+      skip: !want('sbar'),
+      name: 'index.html 注入 k4p-sbar.js（滚动条热区扩展到屏幕边缘）',
+      already: (s) => s.includes(MARK.sbar),
+      apply: (s) => {
+        for (const prev of [
+          '<script src="./k4p-vsel.js"></script>',
+          '<script src="./k4p-proc.js"></script>',
+          '<script src="./k4p-search.js"></script>',
+          '<script src="./k4p-cloudswap.js"></script>',
+          '<script src="./k4p-quiet.js"></script>',
+          '<script src="./k4p-cull.js"></script>',
+          '<script src="./k4p-perf.js"></script>',
+        ]) {
+          if (s.includes(prev)) return s.replace(prev, prev + '<script src="./k4p-sbar.js"></script>');
+        }
+        const m = s.match(/<script src="\.\/kitten\.[0-9a-f]+\.js"><\/script>/);
+        return m ? s.replace(m[0], m[0] + '<script src="./k4p-sbar.js"></script>') : null;
       },
     },
   ]);

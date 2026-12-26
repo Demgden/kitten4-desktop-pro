@@ -445,6 +445,142 @@ const PROBE_PLAIN = `(async () => {
   return JSON.stringify({ ok: fails.length === 0, fails });
 })()`;
 
+// 方向键只在搜索结果中移动高亮，Enter 选高亮项；未搜索时上下键不接管
+const PROBE_KBD = `(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const fails = [];
+  const ok = (cond, msg) => { if (!cond) fails.push(msg); };
+  const ws = Blockly.mainWorkspace;
+  const f = ws.get_all_blocks().find((x) => x.type === 'lists_get' && !x.parent_id)
+    .inputList.flatMap((i) => i.fieldRow).find((x) => x.name === 'VAR');
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+  const key = (input, k, c) => input.dispatchEvent(new KeyboardEvent('keydown', {
+    key: k, code: k, keyCode: c, which: c, bubbles: true, cancelable: true,
+  }));
+  const hl = (normal) => {
+    const el = Array.from(normal.children).find((e) => e.style.background && e.style.background !== 'none');
+    return el ? el.textContent.replace(/\\s+/g, ' ').trim() : '';
+  };
+  f.show_editor();
+  await sleep(450);
+  const normal = document.querySelector('#kitten_widget [class*="normal_menu_wrap"]');
+  const input = document.querySelector('#k4p-vsel-bar input');
+  ok(!!normal && !!input, '面板/搜索栏未出现');
+  if (input && normal) {
+    key(input, 'ArrowDown', 40);
+    await sleep(40);
+    ok(hl(normal) === '', '没打字时按 ↓ 不应高亮选项');
+    ok(window.__k4pVsel.snapshot().nav === 0, '没打字时不应计入方向键导航');
+    setter.call(input, '列');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await sleep(60);
+    key(input, 'ArrowDown', 40);
+    await sleep(30);
+    ok(hl(normal) === '云列表', '↓ 第一次应高亮 云列表，实际 ' + hl(normal));
+    key(input, 'ArrowDown', 40);
+    await sleep(30);
+    ok(hl(normal) === '好友列表', '↓ 第二次应高亮 好友列表，实际 ' + hl(normal));
+    key(input, 'ArrowUp', 38);
+    await sleep(30);
+    ok(hl(normal) === '云列表', '↑ 应回到 云列表，实际 ' + hl(normal));
+    key(input, 'ArrowUp', 38);
+    await sleep(30);
+    ok(hl(normal) === '苹果列表', '↑ 在首项应循环到最后一项 苹果列表，实际 ' + hl(normal));
+    key(input, 'Enter', 13);
+    await sleep(300);
+    ok(f.get_text() === '苹果列表', 'Enter 应选中高亮项 苹果列表，实际 ' + f.get_text());
+    ok(window.__k4pVsel.snapshot().nav === 4, '方向键计数应为 4');
+  }
+  return JSON.stringify({ ok: fails.length === 0, fails });
+})()`;
+
+// 退格/删除：没打过字 → 走编辑器默认快捷删除；打过字后再删光 → 一直屏蔽
+const PROBE_DEL = `(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const fails = [];
+  const ok = (cond, msg) => { if (!cond) fails.push(msg); };
+  const ws = Blockly.mainWorkspace;
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+  const key = (input, k, c) => input.dispatchEvent(new KeyboardEvent('keydown', {
+    key: k, code: k, keyCode: c, which: c, bubbles: true, cancelable: true,
+  }));
+  const f = ws.get_all_blocks().find((x) => x.type === 'lists_get' && !x.parent_id)
+    .inputList.flatMap((i) => i.fieldRow).find((x) => x.name === 'VAR');
+  const n0 = ws.get_all_blocks().length;
+  ws.get_top_blocks().find((b) => b.type === 'variables_get').select();
+  f.show_editor();
+  await sleep(450);
+  const input = document.querySelector('#k4p-vsel-bar input');
+  ok(!!input, '面板/搜索栏未出现');
+  if (input) {
+    key(input, 'Backspace', 8);
+    await sleep(250);
+    ok(ws.get_all_blocks().length === n0 - 1, '没打字时按 Backspace 应删掉选中积木');
+    ok(!document.getElementById('k4p-vsel-bar'), '没打字按 Backspace 后面板应关闭');
+    ok(window.__k4pVsel.snapshot().del >= 1, '默认删除转发计数应 >= 1');
+    f.show_editor();
+    await sleep(450);
+    const input2 = document.querySelector('#k4p-vsel-bar input');
+    ok(!!input2, '第二次打开面板失败');
+    if (input2) {
+      setter.call(input2, '列');
+      input2.dispatchEvent(new Event('input', { bubbles: true }));
+      await sleep(50);
+      setter.call(input2, '');
+      input2.dispatchEvent(new Event('input', { bubbles: true }));
+      await sleep(50);
+      key(input2, 'Backspace', 8);
+      key(input2, 'Delete', 46);
+      await sleep(200);
+      ok(ws.get_all_blocks().length === n0 - 1, '打过字后再删光，Backspace/Delete 仍不应删积木');
+      ok(!!document.getElementById('k4p-vsel-bar'), '打过字后按退格不应关闭搜索面板');
+    }
+  }
+  return JSON.stringify({ ok: fails.length === 0, fails });
+})()`;
+
+// 滚动条右侧/底部热区：贴屏幕边缘和向左/上扩展区都能直接拖动
+const PROBE_SBAR = `(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const fails = [];
+  const ok = (cond, msg) => { if (!cond) fails.push(msg); };
+  const ws = Blockly.mainWorkspace;
+  const p = ws.get_scrollbar();
+  const v = p && p.v_scroll, h = p && p.h_scroll;
+  const vr = v && v.outer_svg_.getBoundingClientRect();
+  const hr = h && h.outer_svg_.getBoundingClientRect();
+  ok(!!vr && !!hr && !!window.__k4pSbar, '滚动条或 k4p-sbar 未就绪');
+  const drag = async (x, y, dx, dy, label) => {
+    const el = document.elementFromPoint(x, y);
+    if (!el) { fails.push(label + '：坐标 ' + Math.round(x) + ',' + Math.round(y) + ' 上无元素'); return; }
+    el.dispatchEvent(new MouseEvent('mousedown', { clientX: x, clientY: y, button: 0, bubbles: true, cancelable: true }));
+    await sleep(40);
+    document.body.dispatchEvent(new MouseEvent('mousemove', { clientX: x + dx, clientY: y + dy, bubbles: true, cancelable: true }));
+    await sleep(40);
+    document.body.dispatchEvent(new MouseEvent('mouseup', { clientX: x + dx, clientY: y + dy, button: 0, bubbles: true, cancelable: true }));
+    await sleep(60);
+  };
+  if (vr && hr && window.__k4pSbar) {
+    ok(vr.width > 0 && hr.width > 0, '两方向滚动条应可见：' + JSON.stringify([vr, hr]));
+    const v0 = ws.content_offset_by_view[1];
+    await drag(window.innerWidth - 2, vr.top + vr.height * 0.5, 0, -120, '右边缘');
+    ok(ws.content_offset_by_view[1] !== v0, '屏幕右边缘应能拖动垂直滚动条');
+    const h0 = ws.content_offset_by_view[0];
+    await drag(hr.left + hr.width * 0.5, window.innerHeight - 2, -120, 0, '下边缘');
+    ok(ws.content_offset_by_view[0] !== h0, '屏幕下边缘应能拖动水平滚动条');
+    const v1 = ws.content_offset_by_view[1];
+    await drag(Math.min(vr.left - 20, window.innerWidth - 35), vr.top + vr.height * 0.5, 0, 90, '左扩展');
+    ok(ws.content_offset_by_view[1] !== v1, '垂直条向左扩展区应能拖动');
+    const hr2 = h.outer_svg_.getBoundingClientRect();
+    const h1 = ws.content_offset_by_view[0];
+    await drag(hr2.left + hr2.width * 0.5, hr2.top - 10, -100, 0, '上扩展');
+    ok(ws.content_offset_by_view[0] !== h1, '水平条向上扩展区应能拖动');
+    const s = window.__k4pSbar.snapshot();
+    ok(s.err === '' && s.hits >= 4, 'snapshot 异常：' + JSON.stringify(s));
+  }
+  return JSON.stringify({ ok: fails.length === 0, fails });
+})()`;
+
 function parse_probe_value(stdout) {
   const lines = stdout.split(/\r?\n/);
   const ln = lines.find((l) => /inject → /.test(l));
@@ -506,6 +642,9 @@ function check_behavior() {
     { name: 'vsel_var', work: vselWork, src: PROBE_VAR },
     { name: 'vsel_misc', work: vselWork, src: PROBE_MISC },
     { name: 'vsel_plain', work: path.join(ROOT, '_probe', 'var3.bcm4'), src: PROBE_PLAIN },
+    { name: 'vsel_kbd', work: vselWork, src: PROBE_KBD },
+    { name: 'vsel_del', work: vselWork, src: PROBE_DEL },
+    { name: 'sbar_hot', work: path.join(ROOT, '_probe', 'chipmunk2d.bcm4'), src: PROBE_SBAR },
   ];
   for (const c of cases) {
     if (opt.only && !opt.only.includes(c.name)) continue;

@@ -95,7 +95,7 @@ for (…) update_collapsed(), render(false);   // 全部排版
    比逐块 `getBoundingClientRect` 快两个数量级（后者 5513 块要 390~660ms）；
 3. 视口外留 0.5 屏余量，`display:none` + `data-k4pcull` 标记（不和引擎自己的 `display` 语义打架）。
 
-**一个坑**：不能「父块在视口外就整枝收掉」。子树只往**下/往右**长，所以
+**一个坑**（旧版按方向判定；2026-12-26 已改为子树包围盒，见下）：不能「父块在视口外就整枝收掉」。子树只往**下/往右**长，所以
 
 - 父块在视口**下方/右侧** → 子树只会更远，可以整枝收（`pruned`，子节点直接跳过）；
 - 父块在视口**上方/左侧** → 子树可能还在视口里，必须继续往下走。
@@ -114,6 +114,65 @@ for (…) update_collapsed(), render(false);   // 全部排版
 拖视角提升有限，原因：只要可见区里有内容，改画布 `transform` 就得重画可见区；
 把整块画布都藏起来才有 41ms 的地板。试过拖拽时连文字一起藏（`102 → 80 ms`，约 22%），
 视觉代价太大，没采用。
+
+### 2026-12-26 改进：子树包围盒裁剪 + 事件驱动重建
+
+用户报「florr 这类 8914 块的作品，优化版还是比积木少时卡」。对照实测（同一台机、dist 优化版）：
+
+| 指标 | 延迟渲染 1398 块 | florr 计算器 8914 块（改前） |
+|---|---|---|
+| SVG 节点 / 整页节点 | 12228 / 16910 | 65139 / 72667 |
+| 静止每帧 | 16.7 ms | 16.7 ms |
+| 平移每帧 | 25.2 ms | 44.3 ms（打开时视角，屏内 0 块）/ 65.7 ms（内容中心，cull 开）/ 72.9 ms（关） |
+| 改值同步 / 下一帧 | 16~40 / 42~80 ms | 65~86 / 148~180 ms（偶发 212 / 393） |
+| `workspace_to_json`（补丁后） | 27.3 ms | 143.9 ms |
+| cull `build()` | 6.1 ms | 21~36 ms |
+
+两个可优化的点（前两条，2026-12-26 已做）：
+
+1. **旧裁剪只收「在视口下/右」的子树**：内容中心视角下 6265 个可遍历块里 3206 个在视口上/左
+   （即使整棵子树都在屏外也不收），只隐藏 749 个；打开时保存视角落在内容右下空白角
+   （workspace_offset `-15083,-15668`），屏幕内 0 个块，裁剪什么也没藏，平移仍 44~47 ms/帧。
+2. **pointerup/keyup 无条件 dirty**：普通点击、平移松手都会在下一帧全量重建坐标表
+   （8914 块 21~36 ms），每次点一下掉 2 帧。
+
+改法（`src/editor/cull.js`）：
+
+- **子树包围盒**：`walkBuild` 时同时记自身 `x/y/w/h` 与 `tf`（transform 串）/`pn`（父节点）/`b`；
+  倒序把子节点范围并进父节点，得到每块整棵子树在画布坐标里的 `subMinX/subMinY/subMaxX/subMaxY`。
+  `run()` 判定「整棵子树的屏幕包围盒是否完全在视口（含 0.5 屏余量）之外」→ 是就整枝 `display:none`
+  （不再分上/左/下/右；simple CTM 走 `a/d/e/f` 快算，一般矩阵留四角兜底）；否则这层不能藏
+  （藏父块会连可见子孙一起藏掉）。
+  （遍历仍只认 `blocklyDraggable`；shadow 块是 `blocklyShadow` 不在表里，但它们在父块 bbox 内，随父块收放。）
+- **事件驱动 dirty**：`ws.add_change_listener(on_change)` 只认会改几何/结构的事件
+  （create/delete/change/move/end_drag…），忽略 `IGNORE` 表里的纯 UI 事件
+  （selected/click/stackclick/commentOpen/scrollbarSet/warningOpen/scale/flyoutShow/
+  category*/simplifiedComment*/FieldFocusChange/contextMenuOpen/context_menu_option/drag_area_change）；`ui` 也忽略。
+  `pointerdown` 期间收到变化事件只记 `pending`，`pointerup/pointercancel` 再 dirty 重建（拖动中不逐帧重建）。
+- **轻量校验 verifyLight**：`pointerup/pointercancel/keyup`（目标为 INPUT/TEXTAREA/SELECT 时跳过，
+  输入框打字不会碰积木，字段改动走 change 事件）且 `!dirty` 时跑：先比 `ws.blockDB_.size`（O(1) 查增删），
+  再逐项比 `b.width/height`、`svg_group.parentNode`、`transform` 字符串；有差才 dirty（兜底撤销/重做这类不走监听器的改动）。
+  每 30 帧的块数兜底检查保留。`R.verify()` 可手动触发；snapshot 新增 `verifyMs/verifyCount/builds`。
+
+实测（dist 优化版，`--nogpu`；脚本 `_tmp/q_cull2.js`，已留 `_probe/cull_check.js`）：
+
+| | 延迟渲染 1398 块 | florr 计算器 8914 块 |
+|---|---|---|
+| 被裁剪隐藏的块（独立 geo 核对；`hiddenInView`/`hiddenOnScreen` 均 0） | 1058~1321 / 1398（旧：24） | 8688~8914 / 8914（旧：749） |
+| 平移每帧（base / center / 左上 / 右下 / 中上） | 17.8~20.6 ms（旧 25.2） | 16.5~20.2 ms（旧 44.3~65.7） |
+| 平移（关裁剪，中心视角） | — | 89.9 ms |
+| 普通 pointerup ×4 | rebuild 0，verifyMs 1.7 | rebuild 0，verifyMs 9.5 |
+| 改值 change 事件 → build | build +1，buildMs 4.4 | build +1，buildMs 28~39 |
+| 直接改 DOM transform 再 pointerup | — | verifyLight 发现 → build +1 |
+| 5513 块 chipmunk2d（回归） | — | hiddenOnScreen 全视角 0；平移 p50 20~25 ms（avg 46~57 被裁剪切换帧抬高） |
+
+多视角核对：每个视角都满足「所有屏幕内/余量内的块 `hiddenByCull=0`」，关裁剪对照同样；
+`node tools/test_editor.js` 12/12 通过。已知观察：verifyLight 在 8914 块时约 9.5 ms/次（1398 块 1.7 ms），
+比旧的全量重建（21~36 ms）便宜但仍是一次点击成本；可选后续是懒校验/按区域校验。
+
+> 改值的 65~86 ms 同步 + 148~180 ms 下一帧（与 `workspace_to_json` 144 ms）属于剩余瓶颈，不在这两刀内：
+> `--profile` 下 JS 只占 ~2.8%，90.5% 是浏览器 `(program)`（改字段变宽 → 祖先链重排/写 path）；
+> 真正的解法是 DOM 虚拟化，代价大，暂未做。
 
 ---
 
@@ -752,9 +811,17 @@ Enter 直接设为第一条匹配项。
   - 输入关键字按名称「包含」匹配（去首尾空格、转小写；保留原选项顺序，只设 `display:none`/空）；
     有关键字时隐藏 `.add_menu_item` 和 `.divider`；无匹配在 `.normal_menu_wrap` 末尾显示
     `.k4p-vsel-empty`「没有匹配的变量 / 列表」；过滤后 `normal.scrollTop=0`；
-  - **打开自动聚焦搜索框**；支持中文输入法 `compositionstart/end`（组合中不过滤）；输入框
-    keydown/keypress/keyup 全 `stopPropagation`（不让编辑器快捷键 / 退格删积木）；
-  - **Enter**：关键字非空时点击第一条可见 `.text_menu_item`（`.click()` 走 React 原 onClick →
+  - **打开自动聚焦搜索框**；支持中文输入法 `compositionstart/end`（组合中不过滤）；
+  - **退格/删除键（2026-12-26 改）**：编辑器全局 `keydown` 绑在 `document` 上且会跳过
+    `is_target_input(e)`（target 是 text 输入框），所以原来在搜索框里按退格不会删积木。
+    现在按「本次面板是否输入过字符」区分：`a.typed` 为假时，`input.blur()` 先让 React 关闭面板，
+    再把 Backspace/Delete 以合成事件转发到 `document.body`（target 非输入框 → 默认快捷删除照常生效）；
+    `a.typed` 一旦为真（可打印键 / 非空 input / compositionstart），本次面板内 keydown/keypress/keyup
+    全 `stopPropagation`，哪怕后来把关键字全删光再按退格也不会误删积木；React 重渲染重建搜索栏时保留 `typed`；
+  - **↑/↓ 方向键（2026-12-26 加）**：仅当 `a.query` 非空时接管，在 `visible_items(a)`（过滤后仍显示的
+    `text_menu_item`）中循环移动高亮（内联蓝底 `#e8f0ff` + 自动滚进可视区，像 Windows 右键菜单）；
+    `a.cursor` 为 -1 表示未选，未搜索时 ↑/↓ 不触发；
+  - **Enter**：关键字非空时点击 `a.cursor` 处的可见项（没选则第一条），`.click()` 走 React 原 onClick →
     `set_value` + `hide`）；关键字为空不动作；**Esc**：有字先清空并恢复完整列表，无字才 `blur()` 关闭面板；
   - 点击搜索栏 / 输入框 `mousedown/pointerdown/mouseup/click/dblclick/touchstart` 全 `stopPropagation`，
     不触发 `.menu_wrap` 的 `onClick: hide`；React 重渲染把搜索栏冲掉时由 observer 按原关键字重建并补回过滤；
@@ -772,17 +839,45 @@ Enter 直接设为第一条匹配项。
 
 开关 / 验证：
 
-- 关掉：`?k4p_vsel=0` 或 `localStorage.k4p_vsel="0"` 后重启；`window.__k4pVsel.snapshot()` → `{on, opens, filtered, picks, err}`。
+- 关掉：`?k4p_vsel=0` 或 `localStorage.k4p_vsel="0"` 后重启；
+  `window.__k4pVsel.snapshot()` → `{on, opens, filtered, picks, nav, del, err}`。
 - 测试作品 `_tmp/vseltest.bcm4`（由 `_probe/var3.bcm4` 加 42 个变量 + 22 个列表、打乱 `variable_order` 顺序，
   并加顶层 `lists_get` / `variables_get` 积木；生成脚本 `_tmp/genvsel.js` 或 `tools/test_editor.js` 内置生成）。
 - 探针：`_probe/vs2.js`（列表 → 向下展开搜索栏在顶部、23 项原始顺序、过滤 / 无匹配提示 / 清空 / Enter 选第一匹配）、
   `vs3.js`（变量 → 向上展开搜索栏在底部、默认顺序、APPLE/苹果大小写与顺序、Enter 选中）、
   `vs5.js`（IME 组合中不过滤、Backspace/Delete 不删积木、Esc 清空→关闭）、`vs6.js`（真实 mousedown/up/click
   点选过滤后的选项）、`vs7.js`（普通下拉方法 increase/decrease 无搜索栏、原行为不变）。
-  另用 `tools/test_editor.js` 内置的 4 个自检行为回归（`vsel_list / vsel_var / vsel_misc / vsel_plain`）全通过。
+  另用 `tools/test_editor.js` 内置的 6 个 vsel 自检行为回归
+  （`vsel_list / vsel_var / vsel_misc / vsel_plain / vsel_kbd / vsel_del`）全通过。
 - 截图：`_bench/vsel_list.jpg`（列表向下展开：搜索栏在面板顶部，输入框与列表同宽）、
   `_bench/vsel_var.jpg`（变量向上展开：搜索栏在面板底部，过滤 apple 只剩 Apple2 / apple）。
 - 验收：`tools/test_editor.js` 静态部分 6/6 通过（`--check` 0 FAIL、官方备份重打 11 文件逐字节相同、`--restore` 无残留）。
+
+---
+
+## 阶段 6l：积木区右侧 / 底部滚动条热区扩展到屏幕边缘（`sbar` 步骤 + `k4p-sbar.js`）
+
+原版滚动条是 Blockly 的 `svg.blocklyScrollbarVertical / Horizontal`（bundle 模块 `ve3c` 的 `Scrollbar` 类），
+`scrollbar_thickness=15`，滑块宽/高只有 `thickness-9=6`；垂直条的位置是
+`absoluteLeft + viewWidth - thickness - 1`，距窗口右边缘还留约 10px。全屏时鼠标贴屏幕右边缘
+点到的是 `.blocklyMainBackground`，抓不到滚动条。
+
+`src/editor/sbar.js` 不改滚动条外观和 bundle，只在 `document` capture 阶段监听 `mousedown`：
+- 若点在 `.blocklyScrollbarVertical/Horizontal` 的滑块或轨道上（除了紧贴屏幕外沿最后 10px 的轨道），
+  直接放行给官方监听，保留「单击轨道翻页 / 拖滑块」分工；
+- 否则若命中扩展热区：垂直条 `x ∈ [rect.left-28, max(innerWidth, rect.right)]`、`y ∈ rect`；
+  水平条 `y ∈ [rect.top-24, max(innerHeight, rect.bottom)]`、`x ∈ rect` →
+  调用原 `on_mousedown_handle.call(bar, e)` 直接进入拖动。
+- **关键坑**：capture 阶段拦截后，事件没经过官方绑在 target 上的 `bind_event_with_checks`，
+  `touch_manager._touch_identifier` 仍为空，随后绑在 `document` 上的 `mousemove` 监听会把第一次拖动忽略；
+  因此转发前先调 `bar.touch_manager.check_touch_identifier(e)` 记为 `"mouse"`。
+  另注意官方 `Events#bind_event_with_checks` 的回调要求 `e.target instanceof Element`，
+  探针里 `mousemove/mouseup` 要派发到 `document.body`（不能是 `document`）。
+
+开关 / 验证：`?k4p_sbar=0` 或 `localStorage.k4p_sbar='0'`；
+`window.__k4pSbar.snapshot()` → `{on, hits, left, up, err}`。实测 `_probe/sbar_probe.js`：
+右边缘拖动垂直滚动 3112→671、底边缘拖动水平滚动 2007→1262、左侧扩展区拖动 671→2502。
+`tools/test_editor.js` 的 `sbar_hot` 用例覆盖这 4 处热区。
 
 ---
 
@@ -791,20 +886,21 @@ Enter 直接设为第一条匹配项。
 `tools/test_editor.js`（只依赖 Node 内置模块）把每次改补丁后的固定流程串起来：
 
 ```bash
-node tools/test_editor.js                 # 全部：静态 + 行为回归（4 个 vsel 自检用例）
+node tools/test_editor.js                 # 全部：静态 + 行为回归（6 个 vsel + 1 个 sbar 自检用例）
 node tools/test_editor.js --static        # 只做静态检查 + 官方备份重打比对 + --restore 清理（几秒）
 node tools/test_editor.js --only=vsel_var # 只跑指定行为用例
 node tools/test_editor.js --no-sync       # 不同步测试副本的 resources/app
 ```
 
 - **静态**：`patch_editor.js --check`（0 FAIL）；把 target 的 `resources/app` 的 js/html/main 复制到 `_tmp/k4chk`，
-  先把所有 `.k4p.bak` 盖回并删掉注入的 `k4p-*.js`，再重打并与 target 逐字节比（11 文件 0 差异）；
+  先把所有 `.k4p.bak` 盖回并删掉注入的 `k4p-*.js`，再重打并与 target 逐字节比（12 文件 0 差异）；
   在 `_tmp/k4chk_restore` 上跑 `--restore` 验证无 `.k4p.bak` / `k4p-*.js` 残留。
   （不整份复制 221MB 的 build 资源，只复制 js/html/main/package.json；删除用逐文件 unlink + rmdir，
   绕开本环境 NODE_OPTIONS 的 safe-delete 回收站 shim。）
 - **行为**：默认把 dist 的改动文件同步到 `_tmp/k4probe`（仅同步 4 个原文件 + `k4p-*.js` + `package.json` 改名为
   `electron_for_kitten4_probe` 避开单实例锁），生成测试作品 `_tmp/_t_vseltest.bcm4` 和自检探针到 `_tmp/_t_<case>.js`
-  （`vsel_list / vsel_var / vsel_misc / vsel_plain`，返回 `{ok, fails}`），用 `_probe/ed.js --ready` 跑；
+  （`vsel_list / vsel_var / vsel_misc / vsel_plain / vsel_kbd / vsel_del / sbar_hot`，返回 `{ok, fails}`），
+  用 `_probe/ed.js --ready` 跑；
   任一失败退出码 1。
 - `_probe/ed.js` 新增 `--ready`（也可 `--ready=判定表达式`）：轮询到 Blockly 工作区有积木（默认判定）后
   再等 `--settle=毫秒`（默认 500）执行 `--inject/--expr`，超时由 `--ready-timeout=毫秒`（默认 30000）控制；
@@ -839,7 +935,8 @@ node tools/patch_editor.js --restore               # 从 .k4p.bak 还原并删�
 | `thr` | 主窗口 `backgroundThrottling:!1`（从播放器同步） | main/index.js |
 | `srch` | 搜索索引更新改增量 + 搜索范围加函数调用名/块注释 + 注释染 #3882FF（9 处 bundle 改动 + 注入 `k4p-search.js`） | bundle + `src/editor/search.js` |
 | `proc` | 函数积木栏按拼音排序 + 顶部搜索栏（1 处 bundle 改动 + 注入 `k4p-proc.js`） | bundle + `src/editor/proc.js` |
-| `vsel` | 变量/列表下拉选择面板加搜索框（1 处 bundle 标记 + 注入 `k4p-vsel.js`） | bundle + `src/editor/vsel.js` |
+| `vsel` | 变量/列表下拉选择面板加搜索框 + 方向键导航 + 退格屏蔽规则（1 处 bundle 标记 + 注入 `k4p-vsel.js`） | bundle + `src/editor/vsel.js` |
+| `sbar` | 积木区右/下滚动条热区扩到屏幕边缘（仅注入 `k4p-sbar.js`，不改 bundle） | `src/editor/sbar.js` + index.html |
 | `num` | 运行时数值分派原生快路径（`__k4pNative` 可回退） | bundle |
 | `rt` | 解释器热路径 7 处（`get_list_id` 缓存 / 时钟 / 时间片 / 短路 / 变量读取） | bundle |
 | `df` | provider 域函数快路径（算术 / 列表替换 / 改变变量） | bundle |
@@ -861,7 +958,7 @@ cmp dist/.../kitten.<hash>.js _tmp/k4chk/.../kitten.<hash>.js
 
 ## 补丁包：`tools/make_patch_pkg.js`
 
-分享给没装开发环境的人用（不进 git，双方都不需要 Node）：只装「改过的 11 个文件 + 一键脚本」。
+分享给没装开发环境的人用（不进 git，双方都不需要 Node）：只装「改过的 12 个文件 + 一键脚本」。
 
 ```bash
 node tools/make_patch_pkg.js          # → dist/k4p编辑器补丁/
@@ -873,8 +970,8 @@ node tools/make_patch_pkg.js --zip    # 顺便 → dist/k4p编辑器补丁.zip�
 | 文件 | 作用 |
 |---|---|
 | `安装补丁.bat` → `apply.ps1` | 备份原文件（`*.k4p.bak`）后把 `files/` 盖进去 |
-| `还原补丁.bat` → `restore.ps1` | 从 `*.k4p.bak` 盖回原文件、删掉新增的 7 个 `k4p-*.js` |
-| `files/resources/app/...` | 11 个文件：4 个被改（`index.html` / `kitten.<hash>.js` / `13.<hash>.js` / `main/index.js`）+ 7 个新增（`k4p-perf/cull/quiet/cloudswap/search/proc/vsel.js`） |
+| `还原补丁.bat` → `restore.ps1` | 从 `*.k4p.bak` 盖回原文件、删掉新增的 8 个 `k4p-*.js` |
+| `files/resources/app/...` | 12 个文件：4 个被改（`index.html` / `kitten.<hash>.js` / `13.<hash>.js` / `main/index.js`）+ 8 个新增（`k4p-perf/cull/quiet/cloudswap/search/proc/vsel/sbar.js`） |
 | `说明.txt` / `【优化说明】.txt` | 对方照着做的步骤 + 每条优化是什么 |
 
 脚本行为（`apply.ps1`）：
@@ -894,9 +991,9 @@ node tools/make_patch_pkg.js --zip    # 顺便 → dist/k4p编辑器补丁.zip�
 
 验收（`_tmp/pkgtest`：用 4 个 `.k4p.bak` 拼出「官方原版」目录）：
 
-1. `cmd /c 安装补丁.bat _tmp\pkgtest` 连跑两次 → 11 个文件与 `dist` 逐字节相同；
+1. `cmd /c 安装补丁.bat _tmp\pkgtest` 连跑两次 → 12 个文件与 `dist` 逐字节相同；
    `.k4p.bak` 只有 4 个、且等于官方原版；
-2. `cmd /c 还原补丁.bat _tmp\pkgtest` → 4 个文件回到 `.k4p.bak`（与原版相同）、7 个 `k4p-*.js` 被删、无 `.k4p.bak` 残留。
+2. `cmd /c 还原补丁.bat _tmp\pkgtest` → 4 个文件回到 `.k4p.bak`（与原版相同）、8 个 `k4p-*.js` 被删、无 `.k4p.bak` 残留。
 
 ---
 
@@ -939,7 +1036,8 @@ prof 分析脚本：`tools/prof_top.js --stacks`（调用路径总时间）、`-
 | `?k4p_quiet=0` / `localStorage.k4p_quiet='0'` | 关掉「隐藏控件不渲染」 |
 | `window.__k4pCull.every` | 裁剪跟随平移的帧间隔（默认 6） |
 | `window.__k4pCull.margin` / `.kick()` | 裁剪屏余量（默认 0.5）/ 强制重建 |
-| `window.__k4pCull.snapshot()` | `{applied, blocks, hidden, shown, passes, lastMs, buildMs, every}` |
+| `window.__k4pCull.snapshot()` | `{applied, blocks, hidden, shown, passes, lastMs, buildMs, every, verifyMs, verifyCount, builds}` |
+| `window.__k4pCull.verify()` | 手动跑一次轻量校验（发现块数/宽高/父节点/transform 变化才重建） |
 | `window.__k4pPerf.snapshot()` | `{applied, serializeMs, lastBlocks}`；`[k4p]` 前缀日志都出自这一层 |
 | `window.__k4pQuiet` | `{on, fired}`，`fired` 是命中的隐藏按钮数 |
 | `window.__k4pDocOn = 1` | 抓 doc 切片到 `__k4pDoc` / `__k4pNew`（下一次 mutate 里读） |
@@ -980,21 +1078,22 @@ prof 分析脚本：`tools/prof_top.js --stacks`（调用路径总时间）、`-
 ```
 src/editor/
   perf.js      workspace_to_json 单遍收集（注入 build/k4p-perf.js）
-  cull.js      积木视口裁剪 + 平移节流（注入 build/k4p-cull.js）
+  cull.js      积木视口裁剪（子树包围盒 + 事件驱动重建 + 轻量校验）与平移节流（注入 build/k4p-cull.js）
   quiet.js     隐藏控件不渲染（注入 build/k4p-quiet.js）
   search.js    搜索索引增量序列化 + 搜索范围补全（注入 build/k4p-search.js，配合 srch 步骤）
   proc.js      自定义积木栏拼音排序 + 搜索栏（注入 build/k4p-proc.js，配合 proc 步骤）
-  vsel.js      变量/列表下拉选择面板加搜索框（注入 build/k4p-vsel.js，配合 vsel 步骤）
+  vsel.js      变量/列表下拉选择面板搜索 + 方向键 + 退格规则（注入 build/k4p-vsel.js，配合 vsel 步骤）
+  sbar.js      积木区右/下滚动条热区扩展到屏幕边缘（注入 build/k4p-sbar.js，配合 sbar 步骤）
 tools/
-  patch_editor.js   打补丁 / 检查 / 还原 / 指定目录（--steps=des,sel,mut,pan,guide,num,rt,df,wdg,cull,quiet,swap,srch,proc,vsel,main,thr；blk 已撤销）
-  make_patch_pkg.js 生成给别人的补丁包（11 个改动文件 + 安装/还原脚本）
+  patch_editor.js   打补丁 / 检查 / 还原 / 指定目录（--steps=des,sel,mut,pan,guide,num,rt,df,wdg,cull,quiet,swap,srch,proc,vsel,sbar,main,thr；blk 已撤销）
+  make_patch_pkg.js 生成给别人的补丁包（12 个改动文件 + 安装/还原脚本）
   test_editor.js    工作流测试：静态检查 + 官方备份重打比对 + --restore 清理 + 自检行为回归
   prof_top.js       profile 分析（--stacks / --kids=函数名）
 dist/Kitten4编辑器/
   【优化说明】.txt   面向使用者的说明（含怎么关）
   resources/app/build/kitten.<hash>.js(.k4p.bak)   改过的 bundle
-  resources/app/build/index.html(.k4p.bak)         注入 6 个 script
-  resources/app/build/k4p-perf.js / k4p-cull.js / k4p-quiet.js / k4p-cloudswap.js / k4p-search.js / k4p-proc.js / k4p-vsel.js
+  resources/app/build/index.html(.k4p.bak)         注入 8 个 script
+  resources/app/build/k4p-perf.js / k4p-cull.js / k4p-quiet.js / k4p-cloudswap.js / k4p-search.js / k4p-proc.js / k4p-vsel.js / k4p-sbar.js
   resources/app/main/index.js(.k4p.bak)            启动开关 + 整页缩放
 _probe/
   ed.js            编辑器探针（--file/--inject/--profile/--shot/--drag/--wheel/--combo/--after/--expr/--nogpu）

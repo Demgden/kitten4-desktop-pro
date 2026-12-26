@@ -70,14 +70,14 @@ node tools/test_editor.js --static  # 只做静态，几秒
 
 ## 分享给别人（只传补丁包）
 
-副本整份约 400 MB，但真正改过的只有 **11 个文件**（6.2 MB），打成 zip 约 1.9 MB：
+副本整份约 400 MB，但真正改过的只有 **12 个文件**（6.2 MB），打成 zip 约 1.9 MB：
 
 ```bash
 node tools/make_patch_pkg.js --zip
 # 产物：dist/k4p编辑器补丁.zip
 ```
 
-包里是 `安装补丁.bat` / `还原补丁.bat` / `说明.txt` / `【优化说明】.txt` / `files/`（11 个文件按原路径摆好）。
+包里是 `安装补丁.bat` / `还原补丁.bat` / `说明.txt` / `【优化说明】.txt` / `files/`（12 个文件按原路径摆好）。
 
 **收补丁的人怎么做**：
 
@@ -103,7 +103,8 @@ src/editor/
   cloudswap.js 「以本地作品替换」按钮（注入 build/k4p-cloudswap.js）
   search.js    搜索索引增量序列化 + 搜索范围补全（注入 build/k4p-search.js，配合 srch 步骤）
   proc.js      自定义积木栏拼音排序 + 搜索栏（注入 build/k4p-proc.js，配合 proc 步骤）
-  vsel.js      变量/列表下拉选择面板加搜索框（注入 build/k4p-vsel.js，配合 vsel 步骤）
+  vsel.js      变量/列表下拉选择面板搜索 + 方向键 + 退格规则（注入 build/k4p-vsel.js，配合 vsel 步骤）
+  sbar.js      积木区右/下滚动条热区扩到屏幕边缘（注入 build/k4p-sbar.js，配合 sbar 步骤）
 tools/
   patch_editor.js   打补丁 / 检查 / 还原 / 指定目录
   make_patch_pkg.js 生成给别人的补丁包（只含改动文件 + 安装/还原脚本，--zip 出压缩包）

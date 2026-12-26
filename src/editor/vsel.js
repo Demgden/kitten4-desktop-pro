@@ -9,21 +9,27 @@
  *   - 搜索栏贴近积木：面板向上展开（菜单 style.bottom 有值）时放在面板最下方，
  *     向下展开（style.top 有值）时放在面板最上方；
  *   - 面板一打开自动聚焦搜索框，直接打字即可过滤；Enter 直接把第一个匹配项设为当前值；
- *     Esc：有字先清空，没字关闭面板；支持中文输入法组合输入；鼠标点选照常工作；
+ *     有关键字时 ↑/↓ 在过滤结果中移动高亮（像 Win 右键菜单，循环移动，Enter 选高亮项），
+ *     没打字时 ↑/↓ 不接管；Esc：有字先清空，没字关闭面板；支持中文输入法组合输入；鼠标点选照常工作；
+ *   - 退格/删除键：本次面板里还没打过任何字时，不屏蔽编辑器的默认快捷删除（关面板并转发按键）；
+ *     只要打过一次字（哪怕后来把字全删光），本次面板里就一直屏蔽，不会误删积木；
  *   - 无匹配时在面板里显示「没有匹配的变量 / 列表」。
  *
  * 配合 tools/patch_editor.js 的 vsel 步骤使用（bundle 只有 1 处标记调用；面板本身的
  * DOM 操作都在这里，React 重渲染时脚本会自己检测并补回搜索栏）。
  * 关掉：地址栏加 ?k4p_vsel=0，或 localStorage.k4p_vsel='0' 后重启。
- * 状态：window.__k4pVsel.snapshot() → {on, opens, filtered, picks, err}
+ * 状态：window.__k4pVsel.snapshot() → {on, opens, filtered, picks, nav, del, err}
  */
 (function () {
   'use strict';
   if (window.__k4pVsel) return;
 
-  var R = (window.__k4pVsel = { on: true, opens: 0, filtered: 0, picks: 0, err: '' });
+  var R = (window.__k4pVsel = { on: true, opens: 0, filtered: 0, picks: 0, nav: 0, del: 0, err: '' });
   R.snapshot = function () {
-    return { on: R.on, opens: R.opens, filtered: R.filtered, picks: R.picks, err: R.err };
+    return {
+      on: R.on, opens: R.opens, filtered: R.filtered, picks: R.picks,
+      nav: R.nav, del: R.del, err: R.err,
+    };
   };
   try {
     if (/[?&]k4p_vsel=0/.test(String(location.search || ''))) R.on = false;
@@ -86,8 +92,9 @@
       // React 重渲染把搜索栏/列表项换掉了：按原类型与原关键字重建
       var keepKind = active.kind;
       var keepQuery = active.input ? active.input.value : '';
+      var keepTyped = !!active.typed;
       teardown();
-      attach(menu, keepKind);
+      attach(menu, keepKind, keepTyped);
       if (active && keepQuery) {
         active.input.value = keepQuery;
         filter(active);
@@ -111,7 +118,7 @@
     }
   }
 
-  function attach(menu, kind) {
+  function attach(menu, kind, typed) {
     var normal = menu.querySelector('[class*="normal_menu_wrap"]');
     if (!normal) return;
 
@@ -157,6 +164,11 @@
       upward: upward,
       query: '',
       composing: false,
+      typed: !!typed, // 本次面板打开期间是否输入过任意字符（一旦为真，退格/删除一直屏蔽）
+      cursor: -1,     // 方向键高亮的过滤结果下标（-1 = 未选）
+      hl: null,       // 当前高亮元素
+      hlBg: '',
+      hlColor: '',
       items: [],
       hint: null,
       oldMaxH: oldMaxH,
@@ -200,17 +212,31 @@
 
     input.addEventListener('compositionstart', function () {
       a.composing = true;
+      a.typed = true;
     });
     input.addEventListener('compositionend', function () {
       a.composing = false;
+      if (input.value) a.typed = true;
       filter(a);
     });
     input.addEventListener('input', function () {
+      if (input.value) a.typed = true;
       if (!a.composing) filter(a);
     });
     input.addEventListener('keydown', function (e) {
+      if (is_del(e) && !a.typed) {
+        // 本次面板打开期间还没打过字：不屏蔽编辑器默认的「退格/删除删积木」
+        e.preventDefault();
+        e.stopPropagation();
+        default_delete(e);
+        return;
+      }
       e.stopPropagation();
-      if (e.isComposing || a.composing || e.keyCode === 229) return;
+      if (e.isComposing || a.composing || e.keyCode === 229) {
+        if (is_printable(e)) a.typed = true;
+        return;
+      }
+      if (is_printable(e)) a.typed = true;
       if (e.key === 'Enter' || e.keyCode === 13) {
         e.preventDefault();
         pick_first(a);
@@ -224,10 +250,21 @@
             input.blur();
           } catch (err) {}
         }
+      } else if (a.query && (e.key === 'ArrowDown' || e.keyCode === 40 || e.key === 'ArrowUp' || e.keyCode === 38)) {
+        // 只有已经输入了搜索词才接管上下键，仅在过滤结果中循环移动高亮
+        e.preventDefault();
+        var vis = visible_items(a);
+        if (!vis.length) return;
+        var down = e.key === 'ArrowDown' || e.keyCode === 40;
+        var next = a.cursor < 0 ? (down ? 0 : vis.length - 1) :
+          (a.cursor + (down ? 1 : -1) + vis.length) % vis.length;
+        set_cursor(a, vis, next);
+        R.nav++;
       }
     });
     ['keypress', 'keyup'].forEach(function (ev) {
       input.addEventListener(ev, function (e) {
+        if (is_del(e) && !a.typed) return;
         e.stopPropagation();
       });
     });
@@ -249,9 +286,80 @@
     }, 0);
   }
 
+  function is_del(e) {
+    return e.key === 'Backspace' || e.key === 'Delete' || e.keyCode === 8 || e.keyCode === 46;
+  }
+
+  function is_printable(e) {
+    return !!(e.key && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey);
+  }
+
+  // 编辑器全局 keydown 绑在 document 上，且会跳过 target 为输入框的事件。
+  // 还没打过字时：先让 React 关闭面板（input.blur，relatedTarget 为空 → onBlur 正常 hide），
+  // 再把退格/删除键转发到 body，让默认快捷删除正常生效。
+  function default_delete(e) {
+    var code = e.key === 'Delete' || e.keyCode === 46 ? 46 : 8;
+    R.del++;
+    try {
+      if (active && active.input) active.input.blur();
+    } catch (err) {}
+    setTimeout(function () {
+      try {
+        var ev = new KeyboardEvent('keydown', {
+          key: code === 46 ? 'Delete' : 'Backspace',
+          code: code === 46 ? 'Delete' : 'Backspace',
+          keyCode: code, which: code, bubbles: true, cancelable: true,
+        });
+        (document.body || document.documentElement).dispatchEvent(ev);
+      } catch (err) {
+        R.err = String((err && err.message) || err).slice(0, 140);
+      }
+    }, 0);
+  }
+
+  function visible_items(a) {
+    var out = [];
+    for (var i = 0; i < a.items.length; i++) {
+      var it = a.items[i];
+      if (it.kind === 'opt' && it.el.style.display !== 'none') out.push(it);
+    }
+    return out;
+  }
+
+  function clear_hl(a) {
+    if (a.hl) {
+      try {
+        a.hl.style.background = a.hlBg;
+        a.hl.style.color = a.hlColor;
+      } catch (e) {}
+    }
+    a.hl = null;
+    a.hlBg = '';
+    a.hlColor = '';
+  }
+
+  function set_cursor(a, vis, idx) {
+    clear_hl(a);
+    a.cursor = idx;
+    var el = vis[idx] && vis[idx].el;
+    if (!el) return;
+    a.hl = el;
+    a.hlBg = el.style.background;
+    a.hlColor = el.style.color;
+    el.style.background = '#e8f0ff';
+    el.style.color = '#2b2f36';
+    try {
+      var r = el.getBoundingClientRect(), br = a.normal.getBoundingClientRect();
+      if (r.top < br.top) a.normal.scrollTop -= br.top - r.top + 4;
+      else if (r.bottom > br.bottom) a.normal.scrollTop += r.bottom - br.bottom + 4;
+    } catch (e) {}
+  }
+
   function filter(a) {
     var q = String(a.input.value || '').trim().toLowerCase();
     a.query = q;
+    clear_hl(a);
+    a.cursor = -1;
     var shown = 0;
     for (var i = 0; i < a.items.length; i++) {
       var it = a.items[i];
@@ -272,17 +380,14 @@
 
   function pick_first(a) {
     if (!a || !a.query) return;
-    for (var i = 0; i < a.items.length; i++) {
-      var it = a.items[i];
-      if (it.kind === 'opt' && it.el.style.display !== 'none') {
-        R.picks++;
-        try {
-          it.el.click();
-        } catch (e) {
-          R.err = String((e && e.message) || e).slice(0, 140);
-        }
-        return;
-      }
+    var vis = visible_items(a);
+    var it = a.cursor >= 0 && a.cursor < vis.length ? vis[a.cursor] : vis[0];
+    if (!it) return;
+    R.picks++;
+    try {
+      it.el.click();
+    } catch (e) {
+      R.err = String((e && e.message) || e).slice(0, 140);
     }
   }
 
@@ -291,6 +396,7 @@
     active = null;
     if (!a) return;
     try {
+      clear_hl(a);
       if (a.bar && a.bar.parentNode) a.bar.parentNode.removeChild(a.bar);
       if (a.hint && a.hint.parentNode) a.hint.parentNode.removeChild(a.hint);
       if (a.normal) {
