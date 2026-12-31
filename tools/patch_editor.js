@@ -34,6 +34,9 @@
  *      （只显示匹配的调用块；空关键字时显示原完整列表），离开/关闭/拖走时收掉并还原
  *   11. bundle + index.html：变量/列表积木的变量/列表选择面板加搜索栏（k4p-vsel.js，vsel 步骤）
  *   12. index.html：扩展积木区右侧/底部滚动条的抓取热区到屏幕边缘（k4p-sbar.js，sbar 步骤）
+ *   13. bundle + index.html：读入工作区（预载）加速（k4p-load.js，load 步骤）——
+ *      读入期间缓存变量/列表下拉结果、已连接的影子块不再解析影子 XML、DOMParser 复用、
+ *      消息分词缓存、测量文字用的 canvas 不挂 body；每处都可由 ?k4p_load=0 关闭
  *      —— bundle 的 show_editor 调 show_widget 前通知 __k4pVselMark（按选项里的 __add_variable/__add_list 标记
  *      认出变量/列表下拉）；脚本在面板贴近积木的一侧插入搜索框（向上展开→底部，向下展开→顶部），
  *      打开即聚焦，按名称包含过滤（原顺序不变），Enter 选第一匹配；「新建变量/列表」在搜索时隐藏
@@ -71,6 +74,8 @@ const MARK = {
   proc: './k4p-proc.js',
   vsel: './k4p-vsel.js',
   sbar: './k4p-sbar.js',
+  load: './k4p-load.js',
+  ux: './k4p-ux.js',
   main: '/* k4p-perf-bootstrap',
 };
 
@@ -251,13 +256,20 @@ const MUT_NEW =
   's=t,c=[];' +
   'try{if(window.__k4pDocOn){window.__k4pDoc=r;window.__k4pNew=s;window.__k4pMgr=this;window.__k4pOps=c}}catch(_){}' +
   'var okOld=!!(a&&a.blocks&&a.blocks[e]&&s&&s.blocks);' +
+  // 判等必须对称！canon 会把空串 / 空对象整个丢掉：
+  // 旧块 shadows 全是空串时 canon 里没有 shadows 键，新块多出一个非空影子（比如
+  // lists_get_value 从 last 切回 first 时补回 INDEX 影子）canon 里就有 shadows 键；
+  // 只查「旧键都在新里」会误判没变 → 不替换 block JSON → doc 缺 shadows.INDEX，
+  // 之后把变量拖进 INDEX 会被 generate_connect_op 当成 statement、跳过删影子，
+  // 留下「影子 + 真积木」两条 INDEX 连接 → 编译报「当前角色编译错误」。
   'var eq=function(a,b){' +
   'if(a===b)return!0;' +
   'if(a===null||b===null||typeof a!=="object"||typeof b!=="object")return!1;' +
   'if(Array.isArray(a)!==Array.isArray(b))return!1;' +
   'if(Array.isArray(a)){if(a.length!==b.length)return!1;' +
   'for(var i=0;i<a.length;i++)if(!eq(a[i],b[i]))return!1;return!0}' +
-  'var ka=Object.keys(a);' +
+  'var ka=Object.keys(a),kb=Object.keys(b);' +
+  'if(ka.length!==kb.length)return!1;' +
   'for(var i=0;i<ka.length;i++){var kk=ka[i];if(!(kk in b)||!eq(a[kk],b[kk]))return!1}return!0};' +
   'var canon=function(v){' +
   'if(v===null||v===void 0)return "";' +
@@ -382,6 +394,78 @@ app.whenReady().then(function(){try{E.BrowserWindow.getAllWindows().forEach(func
 }catch(_){}})();
 `;
 
+
+/**
+ * 预载 / 打开作品加速（load 步骤）：把 block_data_json 读进工作区的链路。
+ * 每项都在 bundle 里判断 window.__k4pLoadOn（由 k4p-load.js 按 ?k4p_load=0 / localStorage 设置，默认开）。
+ */
+const LOAD_EDITS = [
+  {
+    name: '文本测量 canvas 不挂 body（挂着的 canvas 每次测量会同步排版整棵脏 SVG）',
+    tag: '/*k4p-load:measure*/',
+    old:
+      'e.prototype.measure_text=function(e,t){if(!this.canvas_context){var n=document.createElement("canvas");n.style.display="none",document.body.appendChild(n),this.canvas_context=n.getContext("2d")}return this.canvas_context.font=t,this.canvas_context.measureText(e).width}',
+    new:
+      'e.prototype.measure_text=function(e,t){/*k4p-load:measure*/if(window.__k4pLoadOn===!1){if(!this.canvas_context){var n=document.createElement("canvas");n.style.display="none",document.body.appendChild(n),this.canvas_context=n.getContext("2d")}return this.canvas_context.font=t,this.canvas_context.measureText(e).width}if(!this.canvas_context){var n=document.createElement("canvas");this.canvas_context=n.getContext("2d")}return this.__k4pFont!==t&&(this.canvas_context.font=t,this.__k4pFont=t),this.canvas_context.measureText(e).width}',
+  },
+  {
+    name: 'respawn_shadow 已连接时不再解析影子 DOM 字符串',
+    tag: '/*k4p-load:respawn*/',
+    old:
+      'e.prototype.respawn_shadow=function(){var e,t=this.get_source_block(),n=this.get_shadow_dom();if(t.get_workspace()&&!this.is_connected()&&n){',
+    new:
+      'e.prototype.respawn_shadow=function(){/*k4p-load:respawn*/var e,t=this.get_source_block();if(window.__k4pLoadOn!==!1&&(!t.get_workspace()||this.is_connected()))return;var n=this.get_shadow_dom();if(t.get_workspace()&&!this.is_connected()&&n){',
+  },
+  {
+    name: 'string_to_dom 复用同一个 DOMParser',
+    tag: '/*k4p-load:domparser*/',
+    old: 'var n=(new DOMParser).parseFromString(e,"text/xml");return n&&n.firstChild',
+    new:
+      'var n=/*k4p-load:domparser*/(window.__k4pLoadOn!==!1&&(window.__k4pDP||(window.__k4pDP=new DOMParser))||new DOMParser).parseFromString(e,"text/xml");return n&&n.firstChild',
+  },
+  {
+    name: '消息分词 tokenize_interpolation 按字符串缓存',
+    tag: '/*k4p-load:tok*/',
+    old: 'e.prototype.tokenize_interpolation=function(e){var t=[],n=e.split("");',
+    new:
+      'e.prototype.tokenize_interpolation=function(e){/*k4p-load:tok*/var __kt=this.__k4pTok;if(__kt&&this.__k4pTokMsg!==this.Msg)__kt=null;if(__kt&&__kt.has(e))return __kt.get(e);var t=[],n=e.split("");',
+  },
+  {
+    name: '消息分词缓存写入（随 Msg 变化失效）',
+    tag: '/*k4p-load:tok:set*/',
+    old: 'i.length=0,f},e.prototype.get_svg_size=function(e){',
+    new:
+      'i.length=0,window.__k4pLoadOn!==!1&&(__kt||(__kt=new Map,this.__k4pTok=__kt,this.__k4pTokMsg=this.Msg),__kt.size<4000&&__kt.set(e,f.slice())),/*k4p-load:tok:set*/f},e.prototype.get_svg_size=function(e){',
+  },
+  {
+    name: '读入工作区期间开启变量/列表下拉结果缓存（结束即清）',
+    tag: '/*k4p-load:j2w*/',
+    old: 'e.prototype.json_to_workspace=function(e,t){var n=this.events.get_group();',
+    new:
+      'e.prototype.json_to_workspace=function(e,t){/*k4p-load:j2w*/window.__k4pVdCache=window.__k4pLoadOn!==!1?new Map():null;var n=this.events.get_group();',
+  },
+  {
+    name: '读入工作区结束时清掉下拉缓存',
+    tag: '/*k4p-load:j2w:end*/',
+    old: 'this.utils.stop_text_cache()}return i},e.prototype.render_blocks_and_comments=',
+    new:
+      'this.utils.stop_text_cache(),window.__k4pVdCache&&(window.__k4pVdStat&&(window.__k4pVdStat[2]=window.__k4pVdCache.size),window.__k4pVdCache=null)}/*k4p-load:j2w:end*/return i},e.prototype.render_blocks_and_comments=',
+  },
+  {
+    name: 'get_variables_dropdown 命中缓存直接返回副本',
+    tag: '/*k4p-load:vd*/',
+    old: 'function R(e,t){var n=S({type:e,default_word:t,is_dropdown_options:!0});',
+    new:
+      'function R(e,t){/*k4p-load:vd*/var __c=window.__k4pVdCache;if(__c){var __k=e+"|"+t,__h=__c.get(__k);if(__h){window.__k4pVdStat&&window.__k4pVdStat[0]++;return __h.slice()}}var n=S({type:e,default_word:t,is_dropdown_options:!0});',
+  },
+  {
+    name: 'get_variables_dropdown 未命中时写入缓存',
+    tag: '/*k4p-load:vd:set*/',
+    old: '"__add_list"}),n}function z(e,t,n){',
+    new:
+      '"__add_list"}),__c&&(__c.set(__k,n.slice()),window.__k4pVdStat&&window.__k4pVdStat[1]++),/*k4p-load:vd:set*/n}function z(e,t,n){',
+  },
+];
 
 /**
  * 从播放器副本同步的运行时性能补丁。
@@ -599,6 +683,20 @@ const MAIN_THROTTLE = {
 };
 
 /**
+ * 测试探针用：环境变量 K4P_MINIMIZE=1 时窗口就绪后不显示、直接最小化并跳过任务栏。
+ * _probe/ed.js 默认带上这个变量，测试时不再弹窗抢焦点；不用后台脚本定时盯窗口，所以不会慢。
+ */
+const MAIN_MINIMIZE = {
+  name: 'K4P_MINIMIZE=1 时窗口起始即最小化不显示',
+  tag: '/*k4p-min*/',
+  old: 'p.once("ready-to-show",(()=>{null==p||p.show()}))',
+  new:
+    'p.once("ready-to-show",(()=>{/*k4p-min*/' +
+    'if("1"===process.env.K4P_MINIMIZE){try{p.setSkipTaskbar(!0),p.minimize()}catch(_){}return}' +
+    'null==p||p.show()}))',
+};
+
+/**
  * 全局积木搜索（工具栏搜索 / Ctrl+F）：用过一次搜索后编辑掉帧。
  * 官方搜索组件常驻工作区 change 监听：搜索初始化后，每次改积木值都调用
  * workspace_to_json(整个工作区) 并同步搜索索引；每次拖完积木把全部块当 CHANGE 重算；
@@ -689,6 +787,66 @@ const VSEL_EDITS = [
   },
 ];
 
+
+/**
+ * 操作体验修复（ux 步骤）：三处 bundle 改动 + 注入 k4p-ux.js。
+ *  - 函数头（procedures_2_defnoreturn 的 NAME 字段）在 mouseup 上弹重命名框；
+ *    从字段上按下并拖动积木后松手也会走到这里 → 拖动过（超过拖动半径/正在拖积木/拖画布）直接跳过，
+ *    没有移动的普通点击仍照旧进入重命名。
+ *  - 搜索结果跳转 decide_jump：切角色是异步的（大角色还有加载遮罩），原来派发后立刻按块 id 找积木，
+ *    找不到就丢掉 jump。改为交给 k4p-ux.js 的 __k4pJumpWhenReady：等目标积木出现在工作区后再聚焦/高亮；
+ *    同角色且积木已在当前工作区时仍走原来的同步路径。
+ *  - Ctrl+V 粘贴 _paste：鼠标位置由 k4p-ux.js 的 __k4pPastePos 给出（与右键粘贴同一套坐标换算），
+ *    连续粘贴的右下偏移由 __k4pPasteDone 记账，只排自己这一串，不扫描其它积木/连接的覆盖；
+ *    右键粘贴 / 复制并粘贴走原来的显式位置 / XML 坐标路径，行为不变。
+ */
+const UX_EDITS = [
+  {
+    name: '函数头拖动后松手不再触发重命名（未移动的点击仍可改名）',
+    tag: '/*k4p-ux:rename*/',
+    old: 'y.on_mouse_down=function(){return(0,r.__awaiter)(o,void 0,void 0,',
+    new:
+      'y.on_mouse_down=function(__k4e){/*k4p-ux:rename*/' +
+      'if(window.__k4pUxOn!==!1){' +
+      'var __kw=o&&(o.workspace||o.get_workspace&&o.get_workspace());' +
+      'var __kg=__kw&&__kw.get_gesture&&__k4e&&__kw.get_gesture(__k4e);' +
+      'if(__kg&&(__kg.is_dragging_block||__kg.has_exceeded_drag_radius||__kg.is_dragging_workspace))return}' +
+      'return(0,r.__awaiter)(o,void 0,void 0,',
+  },
+  {
+    name: '搜索结果跳转等切角色/加载完成后再定位（不再被加载动画打断）',
+    tag: '/*k4p-ux:jump*/',
+    old:
+      'this.props.action_select_entity({current_entity:r,current_scene:n});' +
+      'for(var o=Blockly.mainWorkspace.get_block_by_id(i),a=o?o.get_collapsed_surround_parent():void 0;' +
+      'a&&a.get_collapsed_surround_parent();)a=a.get_collapsed_surround_parent();' +
+      'a&&this.outlook_manager.set_focused_collapsed_surround_parent(a);' +
+      'var s=a?a.id:i;this.focus_with_specific_poistion(s),this.outlook_manager.set_current_selection_focused_style(s)',
+    new:
+      '{/*k4p-ux:jump*/var __k4self=this,__k4sel={current_entity:r,current_scene:n},' +
+      '__k4go=function(){' +
+      'var o=Blockly.mainWorkspace.get_block_by_id(i),a=o?o.get_collapsed_surround_parent():void 0;' +
+      'for(;a&&a.get_collapsed_surround_parent();)a=a.get_collapsed_surround_parent();' +
+      'a&&__k4self.outlook_manager.set_focused_collapsed_surround_parent(a);' +
+      'var s=a?a.id:i;__k4self.focus_with_specific_poistion(s),' +
+      '__k4self.outlook_manager.set_current_selection_focused_style(s)};' +
+      'if(Blockly.mainWorkspace.get_block_by_id(i)||!window.__k4pJumpWhenReady){' +
+      'this.props.action_select_entity(__k4sel);__k4go()}' +
+      'else{window.__k4pJumpWhenReady(i,__k4go,function(){__k4self.props.action_select_entity(__k4sel)})}}',
+  },
+  {
+    name: 'Ctrl+V 粘贴默认落在鼠标位置，连续粘贴右下偏移（不再检测与其它积木重叠）',
+    tag: '/*k4p-ux:paste*/',
+    old:
+      'if(t)l=t,u.move_by(o.vec2.fromValues(t.x,t.y));else{if(n){var h=this.get_origin_offset_in_pixels(),f=this.get_paste_offset();',
+    new:
+      '/*k4p-ux:paste*/var __k4pUse=!1;' +
+      'if(!t&&n&&window.__k4pPastePos){var __k4p=window.__k4pPastePos(this,e);__k4p&&(t=__k4p,__k4pUse=!0)}' +
+      'if(t)l=t,u.move_by(o.vec2.fromValues(t.x,t.y)),__k4pUse&&window.__k4pPasteDone&&window.__k4pPasteDone(this,u,l);' +
+      'else{if(n){var h=this.get_origin_offset_in_pixels(),f=this.get_paste_offset();',
+  },
+];
+
 function backup(file) {
   const bak = file + '.k4p.bak';
   if (!fs.existsSync(bak)) fs.copyFileSync(file, bak);
@@ -737,6 +895,8 @@ function main() {
   const procDst = path.join(root, 'resources', 'app', 'build', 'k4p-proc.js');
   const vselDst = path.join(root, 'resources', 'app', 'build', 'k4p-vsel.js');
   const sbarDst = path.join(root, 'resources', 'app', 'build', 'k4p-sbar.js');
+  const loadDst = path.join(root, 'resources', 'app', 'build', 'k4p-load.js');
+  const uxDst = path.join(root, 'resources', 'app', 'build', 'k4p-ux.js');
 
   if (opt.restore) {
     for (const f of [bundle, html, mainJs, ...painterChunks].filter(Boolean)) {
@@ -750,6 +910,8 @@ function main() {
     if (fs.existsSync(procDst)) fs.unlinkSync(procDst);
     if (fs.existsSync(vselDst)) fs.unlinkSync(vselDst);
     if (fs.existsSync(sbarDst)) fs.unlinkSync(sbarDst);
+    if (fs.existsSync(loadDst)) fs.unlinkSync(loadDst);
+    if (fs.existsSync(uxDst)) fs.unlinkSync(uxDst);
     return;
   }
 
@@ -781,8 +943,26 @@ function main() {
       return n === 1 ? s.replace(p.old, p.new) : null;
     },
   }));
+  const loadEdits = LOAD_EDITS.map((p) => ({
+    skip: !want('load'),
+    name: p.name,
+    already: (s) => s.includes(p.tag),
+    apply: (s) => {
+      const n = s.split(p.old).length - 1;
+      return n === 1 ? s.replace(p.old, p.new) : null;
+    },
+  }));
   const vselEdits = VSEL_EDITS.map((p) => ({
     skip: !want('vsel'),
+    name: p.name,
+    already: (s) => s.includes(p.tag),
+    apply: (s) => {
+      const n = s.split(p.old).length - 1;
+      return n === 1 ? s.replace(p.old, p.new) : null;
+    },
+  }));
+  const uxEdits = UX_EDITS.map((p) => ({
+    skip: !want('ux'),
     name: p.name,
     already: (s) => s.includes(p.tag),
     apply: (s) => {
@@ -841,7 +1021,7 @@ function main() {
       already: (s) => s.includes('/*k4p-guide*/'),
       apply: (s) => (s.includes(GETRECT_OLD) ? s.replace(GETRECT_OLD, GETRECT_NEW) : null),
     },
-  ].concat(rtEdits, srchEdits, procEdits, vselEdits));
+  ].concat(rtEdits, srchEdits, procEdits, vselEdits, loadEdits, uxEdits));
 
   const painterRep = [];
   if (want('svg')) {
@@ -864,6 +1044,10 @@ function main() {
   if (!opt.check && want('vsel')) fs.copyFileSync(vselSrc, vselDst);
   const sbarSrc = path.join(__dirname, '..', 'src', 'editor', 'sbar.js');
   if (!opt.check && want('sbar')) fs.copyFileSync(sbarSrc, sbarDst);
+  const loadSrc = path.join(__dirname, '..', 'src', 'editor', 'load.js');
+  if (!opt.check && want('load')) fs.copyFileSync(loadSrc, loadDst);
+  const uxSrc = path.join(__dirname, '..', 'src', 'editor', 'ux.js');
+  if (!opt.check && want('ux')) fs.copyFileSync(uxSrc, uxDst);
   if (!opt.check && want('perf')) fs.copyFileSync(perfSrc, perfDst);
   if (!opt.check && want('cull')) fs.copyFileSync(cullSrc, cullDst);
   if (!opt.check && want('quiet')) fs.copyFileSync(quietSrc, quietDst);
@@ -994,6 +1178,49 @@ function main() {
         return m ? s.replace(m[0], m[0] + '<script src="./k4p-sbar.js"></script>') : null;
       },
     },
+    {
+      skip: !want('load'),
+      name: 'index.html 注入 k4p-load.js（预载加速开关与计数）',
+      already: (s) => s.includes(MARK.load),
+      apply: (s) => {
+        for (const prev of [
+          '<script src="./k4p-sbar.js"></script>',
+          '<script src="./k4p-vsel.js"></script>',
+          '<script src="./k4p-proc.js"></script>',
+          '<script src="./k4p-search.js"></script>',
+          '<script src="./k4p-cloudswap.js"></script>',
+          '<script src="./k4p-quiet.js"></script>',
+          '<script src="./k4p-cull.js"></script>',
+          '<script src="./k4p-perf.js"></script>',
+        ]) {
+          if (s.includes(prev)) return s.replace(prev, prev + '<script src="./k4p-load.js"></script>');
+        }
+        const m = s.match(/<script src="\.\/kitten\.[0-9a-f]+\.js"><\/script>/);
+        return m ? s.replace(m[0], m[0] + '<script src="./k4p-load.js"></script>') : null;
+      },
+    },
+    {
+      skip: !want('ux'),
+      name: 'index.html 注入 k4p-ux.js（滚轮惯性 / 积木栏命中区 / 搜索跳转）',
+      already: (s) => s.includes(MARK.ux),
+      apply: (s) => {
+        for (const prev of [
+          '<script src="./k4p-load.js"></script>',
+          '<script src="./k4p-sbar.js"></script>',
+          '<script src="./k4p-vsel.js"></script>',
+          '<script src="./k4p-proc.js"></script>',
+          '<script src="./k4p-search.js"></script>',
+          '<script src="./k4p-cloudswap.js"></script>',
+          '<script src="./k4p-quiet.js"></script>',
+          '<script src="./k4p-cull.js"></script>',
+          '<script src="./k4p-perf.js"></script>',
+        ]) {
+          if (s.includes(prev)) return s.replace(prev, prev + '<script src="./k4p-ux.js"></script>');
+        }
+        const m = s.match(/<script src="\.\/kitten\.[0-9a-f]+\.js"><\/script>/);
+        return m ? s.replace(m[0], m[0] + '<script src="./k4p-ux.js"></script>') : null;
+      },
+    },
   ]);
 
   const mainSrc = fs.readFileSync(mainJs, 'utf8');
@@ -1016,6 +1243,12 @@ function main() {
       mainRep.push(MAIN_THROTTLE.name + ' ok');
     } else mainRep.push(MAIN_THROTTLE.name + ' FAIL(没找到目标)');
   } else mainRep.push(MAIN_THROTTLE.name + ' ' + (want('thr') ? 'skip(已打)' : 'skip(未选)'));
+  if (want('main') && !mainOut.includes(MAIN_MINIMIZE.tag)) {
+    if (mainOut.includes(MAIN_MINIMIZE.old)) {
+      mainOut = mainOut.replace(MAIN_MINIMIZE.old, MAIN_MINIMIZE.new);
+      mainRep.push(MAIN_MINIMIZE.name + ' ok');
+    } else mainRep.push(MAIN_MINIMIZE.name + ' FAIL(没找到目标)');
+  } else mainRep.push(MAIN_MINIMIZE.name + ' ' + (want('main') ? 'skip(已打)' : 'skip(未选)'));
   if (mainOut !== mainSrc && !opt.check) { backup(mainJs); fs.writeFileSync(mainJs, mainOut); }
 
   console.log('目标：' + root);

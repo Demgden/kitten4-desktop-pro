@@ -5,7 +5,33 @@
 整份复制到 `dist/Kitten4编辑器/`，再用 `tools/patch_editor.js` 改掉几个热点。
 **功能与安装版完全一致**，安装版本身一行不动。
 
-产物目录里还有一份面向使用者的 `【优化说明】.txt`（16 条，含怎么关掉每一项）。
+产物目录里还有一份面向使用者的 `【优化说明】.txt`（22 条，含怎么关掉每一项）。
+
+---
+
+## 功能对照：README 表格背后的原理
+
+`README.md` 只列功能与实测数字，这里把每一项「为什么 / 怎么做」收拢备查：
+
+| 功能 | 原理 |
+|---|---|
+| 改一次值 395 → 100 ms | `workspace_to_json` 改为单遍收集，不再每层递归把整棵子树并进父对象 |
+| 静止 22 → 60 fps | 积木按视口裁剪（含子树包围盒）+ 隐藏控件不渲染 |
+| 拖动画布 96 → 51 ms/帧 | 拖拽层搬家、平移节流与事件驱动重建，见阶段 6b / 6d |
+| if 加层 13.4 s → 0.22 s | `generate_mutate_op` 子树 diff，`same()` 同时比 `mutation` |
+| 整页缩放 | 在 `main/index.js` 接管 `Ctrl` + `=` / `-` / `0` |
+| 预览脚本更快 | 同步播放器副本的运行时优化（原生数值运算 / 列表反查缓存 / 控件隐藏不刷新等） |
+| 用过搜索后不再持续掉帧 | 搜索索引改增量更新，点击判断不再扫 `innerHTML`，拖动结束不再整库刷新 |
+| 搜索能命中函数调用与注释 | 调用块把被调函数名排在参数前（显示 `函数名[…]`）；块注释全文进索引（显示 `[注释：…]`，统一 `#3882FF`），注释增删改实时刷新 |
+| 函数栏拼音排序 + 搜索 | `Intl.Collator('zh-CN-u-co-pinyin')` 排序；包装 `flyout.show`，输入时只显示匹配的调用块 |
+| 变量 / 列表下拉搜索 | 紧贴积木一侧插搜索框（向下展开在顶、向上在底），打开即聚焦、原顺序不变；**输入过搜索词后** `↑`/`↓` 在结果里循环移动高亮、`Enter` 确认；没打字时退格/删除仍归编辑器快捷键，打过字则本次面板打开期间一直屏蔽 |
+| 滚动条贴屏幕边缘可拖 | 外观不变，扩展右/下滚动条的鼠标命中热区：右侧向左扩 28 px、向右接到窗口右缘；底部向上扩 24 px、向下接到窗口下缘 |
+| 触控板惯性不串台 / 滑到底即停 | `k4p-ux.js` 全局捕获 `wheel`：到边界或惯性途中滚动目标变了（如下拉关闭后落到积木区）就吞掉余速，停手 140ms 或同区域反向推才恢复；积木区/飞窗/原生滚动/PerfectScrollbar 都覆盖 |
+| 首次打开变量/列表积木栏就能抓积木 | 顶部面板 `foreignObject` 的命中区比可见 HTML 大 1.111 倍，首次打开还排在积木后面，挡住第一个积木中心；样式让 `foreignObject` 不接收指针、只有可见面板内容可点 |
+| 拖函数头不再误触重命名 | 函数定义积木 NAME 字段在 `mouseup` 上弹重命名框；bundle 补丁检查手势拖动距离/正在拖动就跳过，原地点击仍可改名 |
+| 搜索结果跨角色一次点到位 | `decide_jump` 原来切换角色后立刻按块 id 定位（重角色异步加载还没完，找不到就丢）；改为 `__k4pJumpWhenReady` 等目标积木出现后定位+高亮 |
+| 以本地作品替换 | 「保存」旁加按钮，用本地 `.bcm4` 覆盖当前云端作品内容，`work_id` 不变 |
+| 关掉副本不丢工程 | 与安装版共用 `%APPDATA%\electron_for_kitten4`，因此两者不能同时开（单实例锁） |
 
 ---
 
@@ -174,6 +200,40 @@ for (…) update_collapsed(), render(false);   // 全部排版
 > `--profile` 下 JS 只占 ~2.8%，90.5% 是浏览器 `(program)`（改字段变宽 → 祖先链重排/写 path）；
 > 真正的解法是 DOM 虚拟化，代价大，暂未做。
 
+### 2026-12-29 修复：拖动积木的吸附预览被裁剪隐藏
+
+症状（用户报）：拖动积木靠近别的积木、出现吸附预览时，鼠标拖动的积木下方已经吸附（只是预览）的积木会被错误隐藏。
+
+根因：裁剪表 `flat` 里放的是**建表那一刻**的坐标，而拖动积木时这些几何是瞬时的：
+
+1. 吸附预览用的是一个**插入标记块**（`is_insertion_marker()`，拖起时临时创建的幽灵块）。
+   新块默认落在画布坐标原点附近；只要作品内容离原点较远（大作品里很常见），原点就在视口外
+   （超过 0.5 屏余量），它会被 `run()` 按「整棵子树都在视口外」标成 `display:none` + `data-k4pcull`。
+   等它被挪到目标旁显示预览时，裁剪不重建、还是旧坐标，于是预览（以及它 DOM 下挂着的目标积木）
+   一直 `display:none`。
+2. 拖动中插入标记让块数 +2，`step()` 里每 30 帧的块数兜底检查会把 `dirty` 置真，于是**拖动过程中**
+   就重建了裁剪表；同时预览会把目标栈往下顶开，`run()` 每 20 轮又用旧表刷新 `display`，
+   都可能误伤预览/目标积木。
+
+修法（`src/editor/cull.js`）：
+
+- **拖动积木期间冻结裁剪**：`on_change` 收到 `start_drag` 记 `dragBlock=true`、`end_drag` 清掉并 `dirty=true`；
+  `step()` 在 `dragBlock || gestureBlockDrag()` 时直接 return（不 build 也不 run）。`gestureBlockDrag()`
+  看主工作区和 `get_flyout()` 的 `current_gesture_.is_dragging_block`，也能覆盖从积木栏拖出；
+  松手后 `release()` 记 `dirty`，另加一个 `setTimeout(0)` 兜底解冻，防止没收到 `end_drag`。
+  拖动画布（`is_dragging_workspace`）不冻结，平移时的裁剪照常。
+- **插入标记不进裁剪表**：`walkBuild` 遇到 `is_insertion_marker()` 的块不登记它自己，但**继续带着它的坐标偏移**
+  递归它的孩子，保证被吸附的目标积木仍被正常覆盖/显示；即使在拖动外（例如外部强制 `kick`）建表，
+  幽灵块也不会被 cull 藏掉。
+
+验证：`tools/test_editor.js --only=cull_drag`（新增回归用例 `cull_drag`）——`ensure_cull_work()` 由 var3
+生成远离原点的作品（顶层块坐标 +3000，workspace_offset 补 -2700），再追加一个独立 `wait` 栈作目标；
+探针用合成鼠标事件把 warp 栈的底连接对到目标顶连接（走 `last_marker` 那条路径），拖动中强制
+`__k4pCull.kick()` 触发建表，断言预览插入标记与目标积木的 `display` 均不为 none、松手后标记清理且重建。
+旧版 `cull.js` 在同探针下报「吸附预览被裁剪隐藏」；修后通过。真实 CDP 鼠标探针
+（`_tmp/draglive3.js`，`--file=_tmp/var3_far.bcm4`）同样验证了拖动中 `builds` 不再增加、预览可见。
+`tools/test_editor.js --static` 6/6 通过。
+
 ---
 
 ## 阶段 6c：if 加减层卡死（`generate_mutate_op` 子树 diff）
@@ -277,6 +337,37 @@ A/B 复现：把 `same()` 还原成旧版放进 `_tmp/k4old`（同 bundle，只�
 
 注意：只要判定「有变化」就必须**连 `mutation` 一起写进 doc**，不能只补新 shadow 块 ——
 否则 op 应用成功、doc 也变了，但 `mutation` 还是旧值，症状不变。
+
+### 6c-补2：`eq()` 判等必须对称（`lists_get_value` last→first 后拖变量 → 编译错误）
+
+症状（`florr-重置版-latest.bcm4`）：官方编辑器 / 本副本点「开始」报
+`当前角色编译错误，请重试`，播放器却能正常编译。工作区 JSON 看起来正常，
+但保存的 doc 里 `lists_get_value`（TYPE=first）的 INDEX 输入同时挂着两条连接：
+一条 `math_number` 影子（`input_type:"value"`）和一条 `variables_get`（`input_type:"statement"`），
+`blocks[父].shadows` 里还缺 `INDEX`（也缺 `ITEM`），编译器校验 `k()` 按「重复 input_name」抛错。
+
+根因链（`MUT_NEW` 的 `same()` ← `eq()` 只查旧键）：
+
+1. `lists_get_value` 从 `last`（只有 VAR 输入）切回 `first`：`addMutation()` 补回 INDEX 影子并触发
+   mutation 事件；事件里的 `new_json` 含 `shadows:{VAR,INDEX,ITEM}`，其中 INDEX 是非空影子 XML。
+2. 但 doc 里旧块 `shadows` 全是空串（`{VAR:""}`），`canon()` 会把空串/空对象整个丢掉
+   → 旧块 canon **没有 `shadows` 键**；新块 canon 有 `shadows:{INDEX:"..."}`。
+3. 旧 `eq(canon(old), canon(new))` 只遍历 `old` 的键、不检查 `new` 多出的键 → 判「没变」
+   → 父块 JSON 不替换，doc 里父块仍是旧 `shadows`（无 INDEX），但新影子块和连接照样插入。
+4. 用户再把变量积木拖进 INDEX：`generate_connect_op` 用 `parent.shadows["INDEX"] ? "value" : "statement"`
+   推断输入类型，看到缺 `shadows.INDEX` → 当成 `statement`，且 `delete_shadow` 只在 `value` 时执行
+   → 旧影子没删、新连接又插进去 → 两条 INDEX 连接 → 编辑器和官方编译都报错。
+   播放器不跑编辑器这套 `k()` 校验，且编译按积木树/字段走，所以照常能编译。
+
+修法：`eq()` 改成对称深比较——先比 `Object.keys` 数量，再逐键比（`MUT_NEW` 内）。
+
+回归：`tools/test_editor.js` 新增 `mut_lgv` 用例（var3 测试作品：新建 `lists_get_value` →
+切 `last` → 切回 `first` → 把 `variables_get` 连进 INDEX → 借下一次 mutation 抓 `__k4pDoc`），
+断言 doc 父块 `shadows.INDEX` 非空、`connections[父]` 只有变量块一条且 `input_type:"value"`。
+
+数据修复（已做，备份在 `_tmp/florrfix/florr_original_backup.bcm4`）：`计算器` 角色里两处
+（`WVaDTWGPqNZExhYQTpBi.INDEX`、`Ye9992DvL3iSWxwRJdSK.INDEX`）删掉残留的 `math_number` 影子块，
+补回父块 `shadows.INDEX`（保留原影子 XML），把 `variables_get` 连接类型改回 `value`。
 
 ---
 
@@ -881,30 +972,109 @@ Enter 直接设为第一条匹配项。
 
 ---
 
+## 阶段 6m：读入工作区（预载）加速（`load` 步骤 + `k4p-load.js`）
+
+触发问题：打开 7261 块的角色「计算器」（`_probe/petal_only.bcm4`：5 角色共 12760 块，计算器 7261 块 / 2149 影子块）
+时，`Blockly.json.json_to_workspace` 要 **10.8 秒**（建块+连线 `json_to_workspace_headless` 6.2 秒，
+渲染 `render_blocks_and_comments` 4.2 秒，收尾 `set_resizes_enabled` 0.4 秒），期间界面卡住。
+
+改法（`src/editor/load.js` 注入成 `k4p-load.js`：只设开关 `window.__k4pLoadOn` 与计数 `__k4pVdStat`；
+bundle 里 9 处补丁都先判 `window.__k4pLoadOn !== false`，关掉即回原版行为）：
+
+| # | 位置 | 原来 | 改法 |
+|---|---|---|---|
+| 1 | `get_variables_dropdown`（bundle `R(e,t)`，内部 `S()` 遍历 `doc.variables` 建选项） | 每建一个带变量/列表下拉的积木都重建一遍全部变量选项（271 变量 × 两万多块/次） | `json_to_workspace` 开头挂 `window.__k4pVdCache = new Map()`，`finally` 里清空并记条数；`R` 命中直接返回 `slice()` 副本（调用方会 `unshift`）。实测同一工程 **22758 命中 / 3 次重建** |
+| 2 | `Connection.prototype.respawn_shadow` | 先 `get_shadow_dom()` 把影子 XML 解析成 DOM，再判 `is_connected()`；JSON 里影子块本来就连着 → 白解析约 550ms | 先判 `!t.get_workspace()` 或 `this.is_connected()` 直接 return；真需要补影子时再解析 |
+| 3 | `utils.string_to_dom` | 每次 `new DOMParser()` | 共用一个 `window.__k4pDP` |
+| 4 | `utils.tokenize_interpolation` | 每次都重新分词消息模板 | 按字符串缓存（`this.__k4pTok` Map，`this.Msg` 变了失效，上限 4000） |
+| 5 | `utils.measure_text` | 测量 canvas `appendChild` 到 `document.body`（`display:none`）；加载期每次 `canvas.font` / `measureText` 都会把正在变长的整棵 SVG 同步排版一遍 | canvas 不挂 DOM（只建一次 `getContext("2d")`），字体不变不重复写 `font` |
+
+实测（同一台机器、`--nogpu`、`_probe/ldtrace.js` 插桩口径，打开 `_probe/petal_only.bcm4` 的「计算器」7261 块）：
+
+| | 官方 4.11.20 | 本版（其余 17 项 + load） |
+|---|---|---|
+| `json_to_workspace` 合计 | 10.84 s | 8.0~8.8 s（不同轮次） |
+| 其中 `json_to_workspace_headless`（建块/连线） | 6.21 s | 3.6~3.9 s |
+| 其中 `render_blocks_and_comments` | 4.19 s | 3.0~3.4 s |
+| 收尾 `set_resizes_enabled`（首次排版） | 0.44 s | 1.4~1.5 s |
+| `measure_text`（506 次唯一串） | 1.07 s | 0.10 s |
+
+- 第 5 项把测量本身从 1.07s 降到 0.10s，但全部排版量守恒（原来分散在 506 次测量里同步排，现在收尾统一排一次）；
+  交替 A/B（只差第 5 项）总时间仍快约 0.4~0.6s，故保留。
+- 正确性：`_tmp/wshash.js` 对比改前/改后加载同一工程 — 块数 7261、顶层链 62、宽高总和 2041314/442046、
+  几何哈希 `7d7e2f60`、`workspace_to_json` 长度 4954847 / 哈希 `3cce23fc`、连接 7261、影子 2149、注释 22 全同；
+  `_tmp/shadowprobe.js` 删影子块再 `respawn_shadow()` 改前改后一致；`tools/test_editor.js` 15/15。
+- 端到端（双击文件到加载遮罩消失，5 组交替）：改前 16.1/18.1/16.6/18.7/21.6s，改后 16.3/15.4/16.9/16.0/18.1s
+  （无 GPU 会话抖动很大；稳定的是 j2w 这一段约 −2.4s）。
+- 试过但没采用：在 `json_to_workspace` 收尾、首次排版前做「预裁剪」（用缓存的 svg 视口矩形 + canvas style 的
+  translate/scale 估屏幕坐标，先 `display:none` 屏外子树）。此时 `select_workspace` 还没执行 `K(workspace_offset)`
+  把滚动位置设上去，canvas transform 还是初始位置 → 藏错区域，最终真实视口里的子树被藏、随后又被精确裁剪放出来
+  重新排版，反而更慢（10.8s vs 9.9s）。
+- 没动的大头：Pixi 舞台首次渲染/图片解码（j2w 之前约 3.5s）、收尾的首次样式+排版（约 1.4s，隐藏子树仍要算样式）、
+  加载成功后 md5 计算 base64 资源（约 0.6s JS）。
+
+开关 / 验证：`?k4p_load=0` 或 `localStorage.k4p_load='0'` 后重启；
+`window.__k4pLoad.snapshot()` → `{on, vdHits, vdMiss, vdSize, tokSize}`。
+探针：`_probe/ldtrace.js --file=… --nogpu [--exe=绝对路径]`（会 reload，提前注入 `_tmp/ldearly.js` 钩
+`Blockly`/`json_to_workspace`/`measure_text` 并自己 `ipcRenderer.emit('open-file')`，等默认 5 块工程加载完再发，
+否则 store 未就绪报 `unsaved_dialog` / `theatre`）；`_probe/ldprof.js`（直接带文件启动，从最早连上 CDP 起做 CPU 采样）。
+
+---
+
+## 阶段 6n：操作体验修复（`ux` 步骤 + `k4p-ux.js`）
+
+四处官方小毛病 + Ctrl+V 粘贴落点，同一套注入脚本（`src/editor/ux.js` → `build/k4p-ux.js`）+ 3 处 bundle 改动（`UX_EDITS`）：
+
+| # | 症状 | 根因 | 修法 |
+|---|---|---|---|
+| 1 | 触控板在下拉 / 积木区滑动带惯性；下拉里选一项后焦点回到积木区，积木区自己往下滑 | 惯性来自系统连续发的 `wheel` 事件（约 16ms 一发）。官方 Blockly `on_wheel_scroll` / 飞窗 `wheel_` / PerfectScrollbar 每条都照单全收；滑到边界只是 clamp 不动，事件流没停，菜单一关事件改投到积木区就带着余速滚起来 | `k4p-ux.js` 在 `window` 捕获阶段拦 `wheel`（`passive:false`）。按落点认出滚动上下文：飞窗 / 主积木区 / 原生 `overflow:auto|scroll` / `.ps`（变量列表下拉是 `overflow:hidden` + JS 改 `scrollTop`）/ `#kitten_widget` 弹层。用 140ms 间隔把连续 `wheel` 归成一次手势：① 上下文不能再滚（边界）→ 标记 `killed` 并吞掉；② 惯性途中上下文变了（下拉关闭→积木区）→ 吞掉并标记；③ `killed` 后继续吞，直到停手 >140ms 或**同一区域反向推**视为新手势。`Ctrl/Meta+wheel` 是画布缩放不碰。各上下文边界：飞窗用 `constrain_target_pos(viewTop+deltaY) !== content_offset_by_view[1]`；积木区完整复刻 `on_wheel_scroll` 的 clamp 公式（含 Shift 横滚）；原生/PerfectScrollbar 按 `scrollTop+delta` 是否越过 `scrollHeight-clientHeight`（容差 1.5px，PS 的 `scrollTop` 是小数） |
+| 2 | 偶尔（其实是首次）点开「列表 / 变量」积木栏，抓不到第一个积木，重开一次才好 | 这两个分类顶部有一块管理面板，是 `register_flyout_button` 生成的 `foreignObject`：宽高压成 HTML 的 1.111 倍（抵消飞窗 0.9 缩放），透明边比可见面板多出一截；首次打开分类时 label/面板排在积木**后面**（后绘制也后命中），正压住下方第一个 `lists_get` / `variables_get` 的中心，点击落在没有事件的透明 `foreignObject` 上；重开时缓存积木被 `retach` 挪到面板后面，又能点到 | 注入 CSS：`.blocklyFlyout foreignObject{pointer-events:none!important}`、`.blocklyFlyout foreignObject>*{pointer-events:auto!important}`。命中区缩回可见 HTML 面板，面板按钮/拖动排序照常，所有飞窗的 `foreignObject` 控件一起受益 |
+| 3 | 拖函数头时若一开始按在函数名上，拖完松手弹出重命名框 | 函数定义块 `procedures_2_defnoreturn` 的 NAME 字段 `y.on_mouse_down` 实际绑在 `mouseup` 上且不判拖动；拖动中块跟着光标，松手事件仍落在字段上 → 直接派发 `common_input` 弹窗 | bundle 给该 handler 加 `/*k4p-ux:rename*/`：拿 workspace gesture，`is_dragging_block || has_exceeded_drag_radius || is_dragging_workspace` 为真直接 return；没移动的点击照旧改名。`window.__k4pUxOn===false` 时保持原行为 |
+| 4 | 积木搜索结果在别的角色、且那角色积木很多（出加载动画）时，点结果跳不过去，得再点一次 | `decide_jump` 调 `action_select_entity` 后立刻 `get_block_by_id(i)` 定位；重角色（>=1000 块）走 `setTimeout 0` + 加载遮罩异步载入，当前还是旧工作区 → 找不到块，定位/高亮丢失。右键「函数定位」因为订阅了 `@DoAfterSelectWorkspace` 回调所以能一次到位 | bundle 把定位段换成 `/*k4p-ux:jump*/`：当前工作区已有该块（同角色）走原来的同步路径；否则调 `window.__k4pJumpWhenReady(blockId, focus, dispatch)`——先登记再派发，每 16ms 轮询直到块出现（最长 30s，新点击会取消上一条），再执行原来的折叠父块/滚动定位/`set_current_selection_focused_style`。用定时器不用 rAF，窗口最小化也不影响 |
+| 5 | Ctrl+V 粘贴的积木总是堆在画布左上角附近，连按只会在默认落点往右下排；落点附近有别的积木/连接时还会被检测逻辑挤开 | 键盘 Ctrl+V 走 `paste(xml, undefined, true)` → `_paste` 的 `is_move_to_default` 分支用 `get_paste_offset()`（左上角 40,30）当默认落点；随后 `do{…}while(v)` 为了不覆盖已有积木/不撞连接，遍历全部积木坐标与全部连接 `closest(SNAP_RADIUS)`，撞到就 `(+= SNAP_RADIUS, += 2×SNAP_RADIUS)`（实测 48,96）再试 | bundle 给 `_paste` 加 `/*k4p-ux:paste*/`：`n && !t` 时先问 `__k4pPastePos(ws, xml)`，给出鼠标工作区坐标（`k4p-ux.js` 用 `mouse_to_svg + get_translate − get_origin_offset_in_pixels()`，与右键「粘贴」同一套换算，鼠标在画布外时夹回可见区）；`k4p-ux.js` 记账自己这一串连续粘贴（剪贴板签名去掉每次重生成的 id、鼠标位置没变、上一块还在原位），第 k 次落点 = 鼠标 + k×(SNAP_RADIUS, 2×SNAP_RADIUS)，所以连按保持原来的右下偏移，但完全不扫描其它积木/连接（悬停已有积木原位也照贴）；撤销/拖走链尾后再粘贴会补回对应格。右键粘贴（显式位置）和「复制并粘贴」（XML 坐标 + 原冲突检测）不变 |
+
+开关 / 调试：`?k4p_ux=0` 或 `localStorage.k4p_ux='0'` 后重启（关掉滚轮拦截、飞窗命中区 CSS、搜索延迟跳转、函数头拖动保护与 Ctrl+V 粘贴落点）；
+`window.__k4pUx.snapshot()` → `{on, wheel:{total,swallowed,edge,ctxSwitch,reversed}, jump:{armed,focused,cancelled,timeout}, paste:{placed,bumped,fallback}, err}`。
+
+验证：
+
+- `tools/test_editor.js` 新增 5 个行为回归：`ux_flyout`（首次打开列表/变量飞窗，首块中心命中积木、面板按钮仍可点、能拖出新积木）、
+  `ux_rename`（拖函数头不弹重命名、原地点击仍弹）、`ux_paste`（Ctrl+C 后在画布中间 Ctrl+V：首块落点等于官方坐标换算、鼠标在积木左上角附近；鼠标不动连按 3 次偏移严格 (48,96)；撤销后再粘贴补回第三格；换鼠标位置重新贴鼠标；悬停在原积木原位粘贴仍贴鼠标不被挤开）、`ux_wheel`（下拉顶部边界拦截→停手后中部放行→关闭后残余惯性被吞且积木区不动→停手新手势放行；积木区底部拦截/连续吞/反向放行；飞窗底部拦截/反向真滚动）、
+  `ux_jump`（从重角色计算器切到轻角色血条，搜「玩家移动」点结果，一次点击等加载完成定位并高亮；测试作品由 `petal_only.bcm4` 裁成两角色 `_tmp/_t_uxjump.bcm4`，约 38s）。
+- 额外真滚轮 CDP 实测（vseltest 下拉）：12 次 `deltaY=120` 后 `scrollTop` 停在 458.4、`swallowed=8, edge=1`（到边前 3 次正常滚，到边那次起全吞）。
+- 函数头：拖完 `dialog=false`、原地点击 `dialog=true`；搜索跳转：等待约 7.4s 加载完成，`jump.armed=1, focused=1`，目标块 `#globalSearchAnimation` 高亮且在视口内。
+- `_probe/ed.js` 默认把测试窗口最小化（主进程 `K4P_MINIMIZE` 直接不显示，见下节）。
+
+---
+
 ## 工作流测试工具：`tools/test_editor.js` + `_probe/ed.js --ready`
 
 `tools/test_editor.js`（只依赖 Node 内置模块）把每次改补丁后的固定流程串起来：
 
 ```bash
-node tools/test_editor.js                 # 全部：静态 + 行为回归（6 个 vsel + 1 个 sbar 自检用例）
+node tools/test_editor.js                 # 全部：静态 + 行为回归（6 个 vsel + sbar / mut_lgv / cull_drag + 5 个 ux 自检用例）
 node tools/test_editor.js --static        # 只做静态检查 + 官方备份重打比对 + --restore 清理（几秒）
 node tools/test_editor.js --only=vsel_var # 只跑指定行为用例
+node tools/test_editor.js --only=cull_drag # 只跑拖动吸附预览裁剪回归
 node tools/test_editor.js --no-sync       # 不同步测试副本的 resources/app
 ```
 
 - **静态**：`patch_editor.js --check`（0 FAIL）；把 target 的 `resources/app` 的 js/html/main 复制到 `_tmp/k4chk`，
-  先把所有 `.k4p.bak` 盖回并删掉注入的 `k4p-*.js`，再重打并与 target 逐字节比（12 文件 0 差异）；
+  先把所有 `.k4p.bak` 盖回并删掉注入的 `k4p-*.js`，再重打并与 target 逐字节比（14 文件 0 差异）；
   在 `_tmp/k4chk_restore` 上跑 `--restore` 验证无 `.k4p.bak` / `k4p-*.js` 残留。
   （不整份复制 221MB 的 build 资源，只复制 js/html/main/package.json；删除用逐文件 unlink + rmdir，
   绕开本环境 NODE_OPTIONS 的 safe-delete 回收站 shim。）
 - **行为**：默认把 dist 的改动文件同步到 `_tmp/k4probe`（仅同步 4 个原文件 + `k4p-*.js` + `package.json` 改名为
   `electron_for_kitten4_probe` 避开单实例锁），生成测试作品 `_tmp/_t_vseltest.bcm4` 和自检探针到 `_tmp/_t_<case>.js`
-  （`vsel_list / vsel_var / vsel_misc / vsel_plain / vsel_kbd / vsel_del / sbar_hot`，返回 `{ok, fails}`），
-  用 `_probe/ed.js --ready` 跑；
-  任一失败退出码 1。
+  （`vsel_list / vsel_var / vsel_misc / vsel_plain / vsel_kbd / vsel_del / sbar_hot / sbar_zoom / mut_lgv / cull_drag / ux_flyout / ux_rename / ux_paste / ux_wheel / ux_jump`，返回 `{ok, fails}`），
+  用 `_probe/ed.js --ready` 跑（`ux_jump` 用 `--ready=表达式` 等重角色加载完）；任一失败退出码 1。
+  `ux_jump` 的测试作品 `_tmp/_t_uxjump.bcm4` 由 `_probe/petal_only.bcm4` 裁出只留「计算器」(7261)+「血条」(118) 并清理 groups。
 - `_probe/ed.js` 新增 `--ready`（也可 `--ready=判定表达式`）：轮询到 Blockly 工作区有积木（默认判定）后
   再等 `--settle=毫秒`（默认 500）执行 `--inject/--expr`，超时由 `--ready-timeout=毫秒`（默认 30000）控制；
   比固定 `--wait` 少空等且不会在页面没就绪时提前求值；`--inject` 抛异常会打印 `inject EXC`。原有参数不变。
+- **测试窗口默认最小化**：`_probe/ed.js` 启动时给子进程带 `K4P_MINIMIZE=1`；打过补丁的 `main/index.js`（`MAIN_MINIMIZE`，`/*k4p-min*/`）在 `ready-to-show` 里 `setSkipTaskbar(true); minimize()` 后直接 return，不调用 `show()` —— 窗口从头到尾不显示、不抢焦点，也没有后台脚本启动延迟；
+  目标 exe 是官方原版（main 没打过补丁）时，`ed.js` 退回后台 Windows 小脚本盯主进程窗口（`ShowWindowAsync(hwnd, 6)`）。
+  需要看窗口或 `--shot` 截图时加 `--show`（`--no-minimize` 同义）。`ed.js` 结束时还会等编辑器主进程退出再返回，避免下一个用例被单实例锁踢回旧窗口。
 
 ---
 
@@ -937,6 +1107,8 @@ node tools/patch_editor.js --restore               # 从 .k4p.bak 还原并删�
 | `proc` | 函数积木栏按拼音排序 + 顶部搜索栏（1 处 bundle 改动 + 注入 `k4p-proc.js`） | bundle + `src/editor/proc.js` |
 | `vsel` | 变量/列表下拉选择面板加搜索框 + 方向键导航 + 退格屏蔽规则（1 处 bundle 标记 + 注入 `k4p-vsel.js`） | bundle + `src/editor/vsel.js` |
 | `sbar` | 积木区右/下滚动条热区扩到屏幕边缘（仅注入 `k4p-sbar.js`，不改 bundle） | `src/editor/sbar.js` + index.html |
+| `load` | 读入工作区加速：下拉结果缓存、已连接跳过影子解析、DOMParser 复用、消息分词缓存、测量 canvas 不挂 body（9 处 bundle + 注入 `k4p-load.js`） | bundle + `src/editor/load.js` + index.html |
+| `ux` | 操作体验修复：滚轮惯性/边界重置与串台拦截、变量列表飞窗 foreignObject 命中区、函数头拖动不弹重命名、搜索结果等加载完成再跳转、Ctrl+V 粘贴贴鼠标+连续右下偏移（3 处 bundle + 注入 `k4p-ux.js`） | bundle + `src/editor/ux.js` + index.html |
 | `num` | 运行时数值分派原生快路径（`__k4pNative` 可回退） | bundle |
 | `rt` | 解释器热路径 7 处（`get_list_id` 缓存 / 时钟 / 时间片 / 短路 / 变量读取） | bundle |
 | `df` | provider 域函数快路径（算术 / 列表替换 / 改变变量） | bundle |
@@ -958,7 +1130,7 @@ cmp dist/.../kitten.<hash>.js _tmp/k4chk/.../kitten.<hash>.js
 
 ## 补丁包：`tools/make_patch_pkg.js`
 
-分享给没装开发环境的人用（不进 git，双方都不需要 Node）：只装「改过的 12 个文件 + 一键脚本」。
+分享给没装开发环境的人用（不进 git，双方都不需要 Node）：只装「改过的 14 个文件 + 一键脚本」。
 
 ```bash
 node tools/make_patch_pkg.js          # → dist/k4p编辑器补丁/
@@ -970,8 +1142,8 @@ node tools/make_patch_pkg.js --zip    # 顺便 → dist/k4p编辑器补丁.zip�
 | 文件 | 作用 |
 |---|---|
 | `安装补丁.bat` → `apply.ps1` | 备份原文件（`*.k4p.bak`）后把 `files/` 盖进去 |
-| `还原补丁.bat` → `restore.ps1` | 从 `*.k4p.bak` 盖回原文件、删掉新增的 8 个 `k4p-*.js` |
-| `files/resources/app/...` | 12 个文件：4 个被改（`index.html` / `kitten.<hash>.js` / `13.<hash>.js` / `main/index.js`）+ 8 个新增（`k4p-perf/cull/quiet/cloudswap/search/proc/vsel/sbar.js`） |
+| `还原补丁.bat` → `restore.ps1` | 从 `*.k4p.bak` 盖回原文件、删掉新增的 10 个 `k4p-*.js` |
+| `files/resources/app/...` | 14 个文件：4 个被改（`index.html` / `kitten.<hash>.js` / `13.<hash>.js` / `main/index.js`）+ 10 个新增（`k4p-perf/cull/quiet/cloudswap/search/proc/vsel/sbar/load/ux.js`） |
 | `说明.txt` / `【优化说明】.txt` | 对方照着做的步骤 + 每条优化是什么 |
 
 脚本行为（`apply.ps1`）：
@@ -991,9 +1163,9 @@ node tools/make_patch_pkg.js --zip    # 顺便 → dist/k4p编辑器补丁.zip�
 
 验收（`_tmp/pkgtest`：用 4 个 `.k4p.bak` 拼出「官方原版」目录）：
 
-1. `cmd /c 安装补丁.bat _tmp\pkgtest` 连跑两次 → 12 个文件与 `dist` 逐字节相同；
+1. `cmd /c 安装补丁.bat _tmp\pkgtest` 连跑两次 → 14 个文件与 `dist` 逐字节相同；
    `.k4p.bak` 只有 4 个、且等于官方原版；
-2. `cmd /c 还原补丁.bat _tmp\pkgtest` → 4 个文件回到 `.k4p.bak`（与原版相同）、8 个 `k4p-*.js` 被删、无 `.k4p.bak` 残留。
+2. `cmd /c 还原补丁.bat _tmp\pkgtest` → 4 个文件回到 `.k4p.bak`（与原版相同）、10 个 `k4p-*.js` 被删、无 `.k4p.bak` 残留。
 
 ---
 
@@ -1047,6 +1219,10 @@ prof 分析脚本：`tools/prof_top.js --stacks`（调用路径总时间）、`-
 | `window.__k4pProc.snapshot()` | `{on, shows, filtered, err}`（函数积木栏搜索） |
 | `?k4p_vsel=0` / `localStorage.k4p_vsel='0'` | 关掉变量 / 列表下拉选择面板搜索 |
 | `window.__k4pVsel.snapshot()` | `{on, opens, filtered, picks, err}`（变量 / 列表下拉搜索） |
+| `?k4p_load=0` / `localStorage.k4p_load='0'` | 关掉读入工作区加速（下拉缓存 / 影子解析跳过 / DOMParser / 分词缓存 / 测量 canvas 不挂 body） |
+| `window.__k4pLoad.snapshot()` | `{on, vdHits, vdMiss, vdSize, tokSize}`（读入加速层） |
+| `?k4p_ux=0` / `localStorage.k4p_ux='0'` | 关掉操作体验修复（滚轮拦截 / 飞窗命中区 / 函数头拖动保护 / 搜索延迟跳转 / Ctrl+V 粘贴落点） |
+| `window.__k4pUx.snapshot()` | `{on, wheel:{total,swallowed,edge,ctxSwitch,reversed}, jump:{armed,focused,cancelled,timeout}, paste:{placed,bumped,fallback}, err}`（操作体验层） |
 | `Ctrl + = / - / 0` | 整页缩放（`userData/k4p-zoom.json`） |
 | `--restore` | 整体还原官方原版 |
 
@@ -1084,19 +1260,21 @@ src/editor/
   proc.js      自定义积木栏拼音排序 + 搜索栏（注入 build/k4p-proc.js，配合 proc 步骤）
   vsel.js      变量/列表下拉选择面板搜索 + 方向键 + 退格规则（注入 build/k4p-vsel.js，配合 vsel 步骤）
   sbar.js      积木区右/下滚动条热区扩展到屏幕边缘（注入 build/k4p-sbar.js，配合 sbar 步骤）
+  load.js      读入工作区加速的开关与计数（注入 build/k4p-load.js，配合 load 步骤）
+  ux.js        滚轮惯性/边界拦截 + 飞窗 foreignObject 命中区 + 搜索延迟跳转等待 + Ctrl+V 粘贴落点/连续偏移（注入 build/k4p-ux.js，配合 ux 步骤）
 tools/
-  patch_editor.js   打补丁 / 检查 / 还原 / 指定目录（--steps=des,sel,mut,pan,guide,num,rt,df,wdg,cull,quiet,swap,srch,proc,vsel,sbar,main,thr；blk 已撤销）
-  make_patch_pkg.js 生成给别人的补丁包（12 个改动文件 + 安装/还原脚本）
+  patch_editor.js   打补丁 / 检查 / 还原 / 指定目录（--steps=des,sel,mut,pan,guide,num,rt,df,wdg,cull,quiet,swap,srch,proc,vsel,sbar,load,ux,main,thr；blk 已撤销）
+  make_patch_pkg.js 生成给别人的补丁包（14 个改动文件 + 安装/还原脚本）
   test_editor.js    工作流测试：静态检查 + 官方备份重打比对 + --restore 清理 + 自检行为回归
   prof_top.js       profile 分析（--stacks / --kids=函数名）
 dist/Kitten4编辑器/
   【优化说明】.txt   面向使用者的说明（含怎么关）
   resources/app/build/kitten.<hash>.js(.k4p.bak)   改过的 bundle
-  resources/app/build/index.html(.k4p.bak)         注入 8 个 script
-  resources/app/build/k4p-perf.js / k4p-cull.js / k4p-quiet.js / k4p-cloudswap.js / k4p-search.js / k4p-proc.js / k4p-vsel.js / k4p-sbar.js
+  resources/app/build/index.html(.k4p.bak)         注入 10 个 script
+  resources/app/build/k4p-perf.js / k4p-cull.js / k4p-quiet.js / k4p-cloudswap.js / k4p-search.js / k4p-proc.js / k4p-vsel.js / k4p-sbar.js / k4p-load.js / k4p-ux.js
   resources/app/main/index.js(.k4p.bak)            启动开关 + 整页缩放
 _probe/
-  ed.js            编辑器探针（--file/--inject/--profile/--shot/--drag/--wheel/--combo/--after/--expr/--nogpu）
+  ed.js            编辑器探针（--file/--inject/--profile/--shot/--drag/--wheel/--combo/--after/--expr/--nogpu；默认最小化窗口，--show 才显示）
   varpos1.js       浮层拖拽绿线坐标探针（--file/--zoom=页面缩放/--canvas=画布滚轮档数/--dump/--dry）
   ed_*.js          一次性分析脚本（pan / cull / if / doc / jump ...）
 _bench/
@@ -1104,7 +1282,7 @@ _bench/
   ed_*.jpg / v2_*.jpg  截图对比
 ```
 
-测试作品不入库（他人作品数据）：`_probe/chipmunk2d.bcm4`（5513 块，压力测试）、`预瞄.bcm4`（28 块，小作品路径必须用它）。
+测试作品不入库（他人作品数据）：`_probe/chipmunk2d.bcm4`（5513 块，压力测试）、`_probe/petal_only.bcm4`（5 角色共 12760 块，计算器 7261 块，超重角色预载测试）、`预瞄.bcm4`（28 块，小作品路径必须用它）。
 
 ---
 

@@ -11,8 +11,15 @@
  * 于是贴着屏幕边缘也能一下子抓住并拖动；滚动条自身的点击翻页、外观、坐标全不变。
  *
  * 配合 tools/patch_editor.js 的 sbar 步骤使用（只注入本脚本，不改 bundle）。
+ * 另外修掉官方的一个缩放漏洞：整页缩放（Ctrl+= / Ctrl+-）后，页面布局立刻变了，
+ * 但 Blockly 的 svg_resize 要遍历整棵积木树算包围盒，积木多时一次要一两秒，
+ * 这期间滚动条还留在旧尺寸算出的位置，会明显偏内或偏外（甚至热区跟着错位）。
+ * 这里在 ResizeObserver / resize 捕获阶段 / 低频轮询里做轻量校准：只按 injectionDiv
+ * 的实际尺寸重算滚动条位置、轨道长度与滑块长度，不遍历积木，位置公式与官方完全一致；
+ * 官方 svg_resize 随后跑完得到相同结果，不会打架。
+ *
  * 关掉：地址栏加 ?k4p_sbar=0，或 localStorage.k4p_sbar='0' 后重启。
- * 状态：window.__k4pSbar.snapshot() → {on, hits, left, up, err}
+ * 状态：window.__k4pSbar.snapshot() → {on, hits, left, up, fixes, err}
  */
 (function () {
   'use strict';
@@ -23,10 +30,11 @@
     hits: 0,
     left: 28, // 垂直条向左额外命中（像素）
     up: 24,   // 水平条向上额外命中（像素）
+    fixes: 0, // 缩放后滚动条位置轻量校准次数
     err: '',
   });
   R.snapshot = function () {
-    return { on: R.on, hits: R.hits, left: R.left, up: R.up, err: R.err };
+    return { on: R.on, hits: R.hits, left: R.left, up: R.up, fixes: R.fixes, err: R.err };
   };
   try {
     if (/[?&]k4p_sbar=0/.test(String(location.search || ''))) R.on = false;
@@ -45,6 +53,85 @@
     if (bar.outer_svg_.getAttribute('display') === 'none') return false;
     return true;
   }
+
+  function parseTranslate(s, axis) {
+    var m = String(s || '').match(/translate\(\s*(-?[0-9.]+)px[\s,]+(-?[0-9.]+)px/);
+    return m ? (Number(m[axis === 'x' ? 1 : 2]) || 0) : 0;
+  }
+
+  // 滑块长度与位置按缓存的内容尺寸同比缩放，避免缩放后滑块还停在旧长度
+  function fix_bar(bar, view) {
+    var c = bar.scroll_content_size_;
+    if (!(c > 0) || !(view > 0)) return;
+    bar.size_ratio_ = view / c;
+    var oldLen = bar.handle_length_;
+    var newLen = Math.max(0, view * bar.size_ratio_);
+    bar.set_handle_length(newLen);
+    if (oldLen > 0 && typeof bar.handle_position_ === 'number') {
+      bar.set_handle_position(bar.handle_position_ * newLen / oldLen);
+    }
+  }
+
+  // 轻量校准：只按 injectionDiv 实际尺寸重算滚动条位置/轨道/滑块，不遍历积木。
+  // 公式与官方 Scrollbar.resize_view / resize_content 一致。
+  function calibrate() {
+    try {
+      var B = window.Blockly;
+      var ws = B && B.mainWorkspace;
+      var p = pair();
+      if (!ws || !p) return;
+      var inj = ws.get_injection_div && ws.get_injection_div();
+      var svg = ws.get_parent_svg && ws.get_parent_svg();
+      var v = p.v_scroll, h = p.h_scroll;
+      if (!inj || !svg || !v || !h || !v.outer_svg_ || !h.outer_svg_) return;
+      var u = inj.offsetWidth, _ = inj.offsetHeight;
+      if (!u || !_) return;
+      var absLeft = parseTranslate(svg.style.transform, 'x');
+      var absTop = parseTranslate(svg.style.transform, 'y');
+      var thick = Number(v.svg_background_ && v.svg_background_.getAttribute('width')) ||
+                  Number(h.svg_background_ && h.svg_background_.getAttribute('height')) || 15;
+      var vView = Math.max(0, _ - absTop - 1 - (v.pair_ ? thick : 0));
+      var hView = Math.max(0, u - absLeft - 1 - (h.pair_ ? thick : 0));
+      var vX = u - thick - 0.5, vY = absTop + 0.5;
+      var hX = absLeft + 0.5, hY = _ - thick - 0.5;
+      if (svg.cachedWidth_ == u - absLeft && svg.cachedHeight_ == _ - absTop &&
+          v.scroll_view_size_ == vView && h.scroll_view_size_ == hView &&
+          v.position_ && Math.abs(v.position_[0] - vX) < 0.01 && Math.abs(v.position_[1] - vY) < 0.01 &&
+          h.position_ && Math.abs(h.position_[0] - hX) < 0.01 && Math.abs(h.position_[1] - hY) < 0.01) {
+        return;
+      }
+      svg.cachedWidth_ = u - absLeft;
+      svg.cachedHeight_ = _ - absTop;
+      svg.setAttribute('width', svg.cachedWidth_ + 'px');
+      svg.setAttribute('height', svg.cachedHeight_ + 'px');
+      v.set_scroll_view_size(vView);
+      h.set_scroll_view_size(hView);
+      v.set_position(vX, vY);
+      h.set_position(hX, hY);
+      fix_bar(v, vView);
+      fix_bar(h, hView);
+      R.fixes++;
+    } catch (err) {
+      R.err = String((err && err.message) || err).slice(0, 140);
+    }
+  }
+
+  // resize 捕获阶段比官方的 bubble 监听更早；ResizeObserver 与轮询兜住事件丢失/延迟
+  window.addEventListener('resize', function () {
+    calibrate();
+    requestAnimationFrame(calibrate);
+  }, true);
+  if (window.ResizeObserver) {
+    try {
+      var ro = new ResizeObserver(function () { calibrate(); });
+      var waitInj = setInterval(function () {
+        var ws = window.Blockly && window.Blockly.mainWorkspace;
+        var inj = ws && ws.get_injection_div && ws.get_injection_div();
+        if (inj) { clearInterval(waitInj); ro.observe(inj); }
+      }, 200);
+    } catch (e) {}
+  }
+  setInterval(calibrate, 150);
 
   // 热区可能压到悬浮的按钮 / 输入框 / 下拉菜单，这些交给它们自己处理
   function skip_target(el) {

@@ -5,7 +5,7 @@
  * 用法：
  *   node tools/test_editor.js                 # 全部（静态 + 重打比对 + 行为回归）
  *   node tools/test_editor.js --static        # 只做静态检查 + 官方备份重打比对（不启动编辑器，几秒）
- *   node tools/test_editor.js --only=vsel_list,vsel_var   # 只跑指定行为用例
+ *   node tools/test_editor.js --only=vsel_list,ux_wheel  # 只跑指定行为用例
  *   node tools/test_editor.js --no-sync       # 不同步 _tmp/k4probe 的 resources/app（沿用已有副本）
  *   node tools/test_editor.js --target=自定义目录
  *
@@ -254,6 +254,69 @@ function ensure_vsel_work() {
   };
   bd.connections[gid] = {};
   j.project_name = 'vseltest';
+  fs.writeFileSync(out, JSON.stringify(j));
+  return out;
+}
+
+// cull 拖动回归作品：var3 整体平移到远离画布原点的位置（原点落在视口外），
+// 再追加一个独立的 wait 顶层栈（吸附预览用后一个插入标记，旧版 cull 会把它按原点坐标藏掉）
+function ensure_cull_work() {
+  const src = path.join(ROOT, '_probe', 'var3.bcm4');
+  if (!fs.existsSync(src)) throw new Error('缺少本地测试作品 _probe/var3.bcm4');
+  const out = path.join(ROOT, '_tmp', '_t_culldrag.bcm4');
+  const j = JSON.parse(fs.readFileSync(src, 'utf8'));
+  const D = 3000;
+  const a = Object.values(j.theatre.actors)[0];
+  const bd = a.block_data_json;
+  for (const id of Object.keys(bd.blocks)) {
+    const b = bd.blocks[id];
+    if (!b.parent_id && b.location) b.location = [b.location[0] + D, b.location[1] + D];
+  }
+  a.workspace_offset = { x: 184 - D * 0.9, y: 108 - D * 0.9 };
+  const tw = JSON.parse(JSON.stringify(bd.blocks['1A7LUWie502hO2zsV0BG']));
+  const ts = JSON.parse(JSON.stringify(bd.blocks['lorR4bUDaQIpVoGk6O8c']));
+  const WID = 'k4pCullDragTarget001x', SID = 'k4pCullDragShadow001x';
+  tw.id = WID;
+  tw.parent_id = null;
+  tw.location = [D + 500, D + 500];
+  tw.shadows.time = tw.shadows.time.replace(/id='[^']+'/, "id='" + SID + "'");
+  ts.id = SID;
+  ts.parent_id = WID;
+  ts.location = [0, 0];
+  bd.blocks[WID] = tw;
+  bd.blocks[SID] = ts;
+  bd.connections[WID] = {};
+  bd.connections[WID][SID] = bd.connections['1A7LUWie502hO2zsV0BG']['lorR4bUDaQIpVoGk6O8c'];
+  bd.connections[SID] = {};
+  j.project_name = 'culldrag';
+  fs.writeFileSync(out, JSON.stringify(j));
+  return out;
+}
+
+
+// ux 搜索跳转回归作品：从 petal_only 里只留「计算器」(7261 块) 和「血条」(118 块) 两个角色，
+// 初始是重角色计算器；探针先切到血条，再搜「玩家移动」点结果跳回计算器（触发加载遮罩）
+function ensure_ux_jump_work() {
+  const src = path.join(ROOT, '_probe', 'petal_only.bcm4');
+  if (!fs.existsSync(src)) throw new Error('缺少本地测试作品 _probe/petal_only.bcm4');
+  const out = path.join(ROOT, '_tmp', '_t_uxjump.bcm4');
+  const j = JSON.parse(fs.readFileSync(src, 'utf8'));
+  const keepNames = ['计算器', '血条'];
+  const keep = [];
+  for (const id of Object.keys(j.theatre.actors)) {
+    if (keepNames.includes(j.theatre.actors[id].name)) keep.push(id);
+    else delete j.theatre.actors[id];
+  }
+  for (const gid of Object.keys(j.theatre.groups || {})) {
+    const g = j.theatre.groups[gid];
+    g.actors = (g.actors || []).filter((a) => keep.includes(a));
+    if (!g.actors.length) delete j.theatre.groups[gid];
+  }
+  for (const sid of Object.keys(j.theatre.scenes || {})) {
+    const sc = j.theatre.scenes[sid];
+    if (Array.isArray(sc.actors)) sc.actors = sc.actors.filter((a) => keep.includes(a));
+  }
+  j.project_name = 'uxjump';
   fs.writeFileSync(out, JSON.stringify(j));
   return out;
 }
@@ -581,6 +644,467 @@ const PROBE_SBAR = `(async () => {
   return JSON.stringify({ ok: fails.length === 0, fails });
 })()`;
 
+// 整页缩放后滚动条位置校准：布局尺寸变了而官方 svg_resize 尚未跑完时，
+// 滚动条必须仍贴齐画布右/下边缘（不偏内、不偏外）
+const PROBE_SBAR_ZOOM = `(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const fails = [];
+  const ok = (cond, msg) => { if (!cond) fails.push(msg); };
+  const ws = Blockly.mainWorkspace;
+  const inj = ws.get_injection_div();
+  const p = ws.get_scrollbar();
+  const v = p && p.v_scroll, h = p && p.h_scroll;
+  ok(!!inj && !!v && !!h && !!window.__k4pSbar, '滚动条 / k4p-sbar 未就绪');
+  if (!inj || !v || !h) return JSON.stringify({ ok: false, fails });
+  const check = (label) => {
+    const ir = inj.getBoundingClientRect();
+    const vr = v.outer_svg_.getBoundingClientRect();
+    const hr = h.outer_svg_.getBoundingClientRect();
+    ok(Math.abs(vr.right - ir.right) <= 2.5,
+      label + '：垂直条右缘应贴画布右缘，偏差 ' + (vr.right - ir.right).toFixed(1) + 'px');
+    ok(Math.abs(hr.bottom - ir.bottom) <= 2.5,
+      label + '：水平条下缘应贴画布下缘，偏差 ' + (hr.bottom - ir.bottom).toFixed(1) + 'px');
+  };
+  check('初始');
+  const oldW = inj.style.width, oldH = inj.style.height;
+  inj.style.width = Math.max(400, inj.offsetWidth - 140) + 'px';
+  inj.style.height = Math.max(300, inj.offsetHeight - 120) + 'px';
+  await sleep(450);
+  check('缩小后');
+  inj.style.width = oldW;
+  inj.style.height = oldH;
+  await sleep(450);
+  check('还原后');
+  const s = window.__k4pSbar.snapshot();
+  ok(s.err === '' && s.fixes >= 2, '校准计数/异常：' + JSON.stringify(s));
+  return JSON.stringify({ ok: fails.length === 0, fails });
+})()`;
+
+// if 子树 diff 判等回归：lists_get_value 从 last 切回 first（补回 INDEX 影子）再拖变量进 INDEX，
+// doc 里父块必须换新（带 shadows.INDEX），连接类型必须是 value，不能留下「影子+真积木」两条 INDEX
+const PROBE_MUT_LGV = `(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const fails = [];
+  const ok = (cond, msg) => { if (!cond) fails.push(msg); };
+  const ws = Blockly.mainWorkspace;
+  const lgvId = 'k4pMutLgvTest0001';
+  const vgId = 'k4pMutVarGetTest01';
+  const capId = 'k4pMutCapTest0001';
+  window.__k4pDocOn = 1;
+  let vid = null;
+  try {
+    const j0 = Blockly.json.workspace_to_json(ws);
+    for (const id in j0.blocks) {
+      const b = j0.blocks[id];
+      if (b && b.type === 'variables_get' && b.fields && b.fields.VAR) { vid = b.fields.VAR; break; }
+    }
+  } catch (e) {}
+  ok(!!vid, '测试作品里找不到 variables_get 的变量 id');
+  const b = ws.new_block('lists_get_value', lgvId);
+  ok(!!b, 'new_block lists_get_value 失败');
+  if (b) {
+    b.set_field_value('last', 'TYPE');
+    await sleep(120);
+    b.set_field_value('first', 'TYPE');
+    await sleep(120);
+    const vg = ws.new_block('variables_get', vgId);
+    ok(!!vg, 'new_block variables_get 失败');
+    if (vg) {
+      vg.set_field_value(vid, 'VAR');
+      const inp = b.get_input('INDEX');
+      ok(!!inp && !!inp.connection, '切回 first 后没有 INDEX 输入');
+      if (inp && inp.connection) {
+        inp.connection.connect(vg.output_connection);
+        await sleep(200);
+        const cap = ws.new_block('lists_get_value', capId);
+        window.__k4pDoc = null;
+        if (cap) cap.set_field_value('last', 'TYPE');
+        await sleep(180);
+        const d = window.__k4pDoc;
+        ok(!!d, '没抓到 doc 快照（mutation 事件未触发？）');
+        if (d) {
+          const blk = d.blocks && d.blocks[lgvId];
+          const conns = (d.connections && d.connections[lgvId]) || {};
+          const cvg = conns[vgId];
+          ok(!!blk, 'doc 里缺父块');
+          ok(!!blk && blk.shadows && typeof blk.shadows.INDEX === 'string' && blk.shadows.INDEX.length > 0,
+            'doc 父块缺 shadows.INDEX（块没被替换）');
+          const keys = Object.keys(conns);
+          ok(keys.length === 1 && keys[0] === vgId, 'doc 里 INDEX 连接应只有变量块，实际 ' + JSON.stringify(keys));
+          ok(!!cvg && cvg.input_name === 'INDEX' && cvg.input_type === 'value',
+            'doc 里变量块连接类型应为 value，实际 ' + JSON.stringify(cvg));
+          ok(!!d.blocks[vgId] && d.blocks[vgId].parent_id === lgvId, 'doc 里变量块 parent_id 不对');
+        }
+        const j = Blockly.json.workspace_to_json(ws);
+        const wc = (j.connections && j.connections[lgvId]) || {};
+        ok(Object.keys(wc).length === 1 && !!wc[vgId] && wc[vgId].input_type === 'value',
+          '工作区 INDEX 连接不对 ' + JSON.stringify(Object.keys(wc)));
+      }
+    }
+  }
+  return JSON.stringify({ ok: fails.length === 0, fails });
+})()`;
+
+
+// 变量/列表积木栏：首次打开时顶部面板的 foreignObject 不能挡住第一个积木；且积木仍能拖出来
+const PROBE_UX_FLYOUT = `(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const fails = [];
+  const ok = (cond, msg) => { if (!cond) fails.push(msg); };
+  const ws = Blockly.mainWorkspace;
+  // 探针默认最小化窗口，CSS transition 可能不推进；关掉飞窗滑入动画，位置直接到位
+  try { const fo = ws.get_toolbox().flyout.get_svg_root && ws.get_toolbox().flyout.get_svg_root(); if (fo) fo.setAttribute('disable-animation', 'true'); } catch (e) {}
+  const clickCat = async (name) => {
+    const row = Array.from(document.querySelectorAll('.blocklyToolboxDiv .blocklyTreeLabel')).find((e) => (e.textContent || '').trim() === name);
+    if (!row) return false;
+    const rr = row.getBoundingClientRect();
+    for (const type of ['mousedown', 'mouseup', 'click']) {
+      row.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window, clientX: rr.left + 10, clientY: rr.top + 10, button: 0 }));
+    }
+    await sleep(700);
+    return true;
+  };
+  const testCat = async (catName, widgetId) => {
+    ok(await clickCat(catName), catName + ' 分类未找到');
+    const fl = ws.get_toolbox().flyout;
+    ok(fl.is_visible(), catName + ' 飞窗未打开');
+    const tops = fl.get_workspace().get_top_blocks(false);
+    ok(tops.length > 0, catName + ' 飞窗里没有积木');
+    if (!tops.length) return;
+    const b = tops[0];
+    const br = b.svg_group.getBoundingClientRect();
+    const cx = br.left + br.width / 2, cy = br.top + br.height / 2;
+    const hit = document.elementFromPoint(cx, cy);
+    ok(!!hit && b.svg_group.contains(hit), catName + ' 首个积木中心被挡住: ' + (hit ? hit.tagName + '.' + String(hit.getAttribute('class') || '') : 'null'));
+    const fo = fl.get_workspace().get_canvas().querySelector('foreignObject');
+    ok(!!fo && getComputedStyle(fo).pointerEvents === 'none', catName + ' foreignObject 未设为 pointer-events:none');
+    ok(!!fo && fo.firstElementChild && getComputedStyle(fo.firstElementChild).pointerEvents === 'auto', catName + ' 面板内容应保持可点');
+    const widget = document.getElementById(widgetId);
+    if (widget) {
+      const wb = widget.querySelector('[class*="add_variable_btn"]') || widget;
+      const wr = wb.getBoundingClientRect();
+      const wh = document.elementFromPoint(wr.left + wr.width / 2, wr.top + wr.height / 2);
+      ok(!!wh && widget.contains(wh), catName + ' 顶部面板按钮被挡或不可点');
+    }
+    const n0 = ws.get_all_blocks().length;
+    const x = cx, y = cy;
+    const fire = (el, type, px, py, buttons) => el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window, clientX: px, clientY: py, button: 0, buttons: buttons || 1 }));
+    fire(hit || b.svg_group, 'mousedown', x, y, 1);
+    await sleep(40);
+    for (let i = 1; i <= 8; i++) { fire(document.body, 'mousemove', x + i * 30, y + i * 10, 1); await sleep(20); }
+    fire(document.body, 'mouseup', x + 240, y + 80, 0);
+    await sleep(350);
+    ok(ws.get_all_blocks().length === n0 + 1, catName + ' 首个积木首次打开时应能拖出新积木: ' + n0 + '→' + ws.get_all_blocks().length);
+  };
+  await testCat('列表', 'list_widget');
+  await testCat('变量', 'variable_widget');
+  return JSON.stringify({ ok: fails.length === 0, fails });
+})()`;
+
+// 函数头拖动后松手不进重命名；原地点击仍进重命名
+const PROBE_UX_RENAME = `(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const fails = [];
+  const ok = (cond, msg) => { if (!cond) fails.push(msg); };
+  const ws = Blockly.mainWorkspace;
+  ws.start_drag_metrics = ws.get_metrics(); ws.scroll(-146, 108); ws.scroll(-146, 108);
+  await sleep(250);
+  const def = ws.get_all_blocks().find((b) => b.type === 'procedures_2_defnoreturn');
+  ok(!!def, '测试作品里找不到函数定义积木');
+  if (!def) return JSON.stringify({ ok: false, fails });
+  const field = def.inputList.flatMap((i) => i.fieldRow).find((f) => f.name === 'NAME');
+  const fg = field.field_group;
+  const fire = (el, type, x, y, buttons) => el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y, button: 0, buttons: buttons || 1 }));
+  const dialogOpen = () => !!document.querySelector('[class*="CUI-dialog-open-dialog"]');
+  let r = fg.getBoundingClientRect();
+  let x = r.left + r.width / 2, y = r.top + r.height / 2;
+  let hit = document.elementFromPoint(x, y);
+  ok(!!hit && def.svg_group.contains(hit), '函数名区域没有命中积木');
+  fire(hit || fg, 'mousedown', x, y, 1);
+  await sleep(40);
+  for (let i = 1; i <= 8; i++) { fire(document.body, 'mousemove', x + i * 10, y + i * 4, 1); await sleep(20); }
+  const upHit = document.elementFromPoint(x + 80, y + 32);
+  fire(upHit || fg, 'mouseup', x + 80, y + 32, 0);
+  await sleep(300);
+  ok(!dialogOpen(), '拖动函数头后松手不应弹出重命名框');
+  ok(!document.querySelector('[class*="CUI-dialog-body"]') || !/函数\\s*名称/.test((document.querySelector('[class*="CUI-dialog-body"]') || {}).innerText || ''), '拖动后出现了函数重命名弹窗');
+  // 原地点击（不移动）仍应进入重命名
+  r = fg.getBoundingClientRect();
+  x = r.left + r.width / 2; y = r.top + r.height / 2;
+  hit = document.elementFromPoint(x, y);
+  fire(hit || fg, 'mousedown', x, y, 1);
+  await sleep(40);
+  fire(hit || fg, 'mouseup', x, y, 0);
+  await sleep(350);
+  ok(dialogOpen(), '原地点击函数名仍应弹出重命名框');
+  const s = window.__k4pUx && window.__k4pUx.snapshot();
+  ok(!!s && s.err === '', 'ux snapshot 异常：' + JSON.stringify(s));
+  return JSON.stringify({ ok: fails.length === 0, fails });
+})()`;
+
+// 滚轮：滑到边界后吞掉余速；下拉关闭后残余惯性不落到积木区；停手/反向恢复
+const PROBE_UX_WHEEL = `(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const fails = [];
+  const ok = (cond, msg) => { if (!cond) fails.push(msg); };
+  const ws = Blockly.mainWorkspace;
+  const U = window.__k4pUx;
+  ok(!!U && U.snapshot().on, 'ux 未装载');
+  if (!U) return JSON.stringify({ ok: false, fails });
+  const wev = (el, dx, dy) => {
+    const r = el.getBoundingClientRect();
+    const e = new WheelEvent('wheel', { bubbles: true, cancelable: true, view: window, deltaX: dx, deltaY: dy, clientX: r.left + 20, clientY: r.top + 20 });
+    const ret = el.dispatchEvent(e);
+    return { prevented: !ret || e.defaultPrevented };
+  };
+  const snap = () => U.snapshot().wheel;
+  // 1) 下拉面板在顶部继续上滑：应被吞并标记边界
+  const f = ws.get_all_blocks().find((b) => b.type === 'lists_get' && !b.parent_id)
+    .inputList.flatMap((i) => i.fieldRow).find((x) => x.name === 'VAR');
+  f.show_editor();
+  await sleep(450);
+  const norm = document.querySelector('#kitten_widget [class*="normal_menu_wrap"]');
+  ok(!!norm, '列表面板未出现');
+  const svg = ws.get_parent_svg();
+  if (norm) {
+    norm.scrollTop = 0;
+    await sleep(180);
+    const w0 = snap();
+    const r1 = wev(norm, 0, -120);
+    ok(r1.prevented && snap().edge > w0.edge, '下拉在顶部继续上滑应被拦截并计边界: ' + JSON.stringify(snap()));
+    // 2) 停手 200ms 后新手势正常下滑（中途）应放行
+    await sleep(210);
+    const wm = snap();
+    wev(norm, 0, 120);
+    ok(snap().swallowed === wm.swallowed, '下拉中部正常下滑不应被吞: ' + JSON.stringify([wm, snap()]));
+    // 3) 立刻关闭面板（80ms < 140ms，仍在同一惯性串内），残余惯性落到积木区应被吞 context 切换
+    const input = document.querySelector('#k4p-vsel-bar input');
+    if (input) input.blur();
+    await sleep(80);
+    const y0 = ws.content_offset_by_view[1];
+    const w1 = snap();
+    const r2 = wev(svg, 0, 120);
+    ok(r2.prevented && snap().swallowed > w1.swallowed, '下拉关闭后残余惯性落到积木区应被拦截: ' + JSON.stringify(snap()));
+    ok(snap().ctxSwitch > w1.ctxSwitch, '上下文切换计数未增加: ' + JSON.stringify(snap()));
+    ok(ws.content_offset_by_view[1] === y0, '残余惯性不应滚动积木区');
+    // 4) 停手 200ms 后是新手势，应放行
+    await sleep(210);
+    const w2 = snap();
+    const r3 = wev(svg, 0, -120);
+    ok(!r3.prevented && snap().swallowed === w2.swallowed, '停手后新手势应放行: ' + JSON.stringify(snap()));
+  }
+  // 5) 积木区滚到底后继续下滑：应被吞；反向推视为新手势
+  await sleep(200);
+  ws.on_wheel_scroll({ deltaY: 1e6, deltaX: 0, deltaMode: 0, ctrlKey: false, shiftKey: false, preventDefault() {} });
+  await sleep(180);
+  await sleep(160);
+  const w3 = snap();
+  const r4 = wev(svg, 0, 80);
+  ok(r4.prevented && snap().edge > w3.edge, '积木区在底部继续下滑应被拦截: ' + JSON.stringify(snap()));
+  const r4b = wev(svg, 0, 80);
+  ok(r4b.prevented && snap().swallowed === w3.swallowed + 2, '积木区底部连续惯性应继续被吞');
+  const r4c = wev(svg, 0, -80);
+  ok(!r4c.prevented && snap().reversed > w3.reversed, '同区域反向推应视为新手势/反向恢复');
+  // 6) 积木栏飞窗滚到底后继续下滑：应被吞
+  await sleep(200);
+  const row = Array.from(document.querySelectorAll('.blocklyToolboxDiv .blocklyTreeLabel')).find((e) => (e.textContent || '').trim() === '列表');
+  const rr = row.getBoundingClientRect();
+  for (const type of ['mousedown', 'mouseup', 'click']) row.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window, clientX: rr.left + 10, clientY: rr.top + 10, button: 0 }));
+  await sleep(700);
+  const fl = ws.get_toolbox().flyout;
+  fl.scrollbar_.set(1e6);
+  await sleep(200);
+  const w4 = snap();
+  const r5 = wev(fl.svg_group, 0, 80);
+  ok(r5.prevented && snap().edge > w4.edge, '飞窗在底部继续下滑应被拦截: ' + JSON.stringify(snap()));
+  await sleep(180);
+  const w5 = snap();
+  const off0 = fl.scrollbar_.workspace_.content_offset_by_view[1];
+  wev(fl.svg_group, 0, -80);
+  ok(snap().swallowed === w5.swallowed, '飞窗反向滚不应被脚本吞');
+  await sleep(120);
+  const off1 = fl.scrollbar_.workspace_.content_offset_by_view[1];
+  ok(off1 < off0, '飞窗反向上滚应真的滚动: ' + off0 + '→' + off1);
+  const s = U.snapshot();
+  ok(s.err === '', 'ux snapshot 异常：' + JSON.stringify(s));
+  return JSON.stringify({ ok: fails.length === 0, fails });
+})()`;
+
+// Ctrl+V 粘贴：默认落在鼠标位置（与右键粘贴同一套坐标换算），连续粘贴按原偏移 (48, 96) 向右下，
+// 鼠标移动/撤销后按规则归位；不再检测落点是否和已有积木/连接重叠（悬停在原积木原位粘贴不被挤开）
+const PROBE_UX_PASTE = `(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const fails = [];
+  const ok = (cond, msg) => { if (!cond) fails.push(msg); };
+  const ws = Blockly.mainWorkspace;
+  const U = window.__k4pUx;
+  ok(!!U && U.snapshot().on, 'ux 未装载');
+  if (!U) return JSON.stringify({ ok: false, fails });
+  const svg = ws.get_parent_svg();
+  const sr = svg.getBoundingClientRect();
+  const fireM = (el, type, x, y, buttons) => el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y, button: 0, buttons: buttons || 0 }));
+  const key = (code, ch) => document.body.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ctrlKey: true, keyCode: code, which: code, key: ch }));
+  // 官方右键粘贴的鼠标坐标换算（用于校验落点）
+  const pointOf = (cx, cy) => {
+    const p = ws.utils.mouse_to_svg({ clientX: cx, clientY: cy }, svg, ws.get_inverse_screen_ctm());
+    const ro = ws.get_origin_offset_in_pixels();
+    const st = svg.style.transform || svg.getAttribute('transform') || '';
+    const m = st.match(/translate\\(\\s*([+-]?\\d*\\.?\\d+)[^,]*,\\s*([+-]?\\d*\\.?\\d+)/);
+    const tr = m ? { x: +m[1], y: +m[2] } : { x: 0, y: 0 };
+    return { x: (p.x + tr.x - ro[0]) / ws.scale, y: (p.y + tr.y - ro[1]) / ws.scale };
+  };
+  const b = ws.get_top_blocks().filter((x) => !x.is_shadow())[0];
+  ok(!!b, '作品里没有积木');
+  if (!b) return JSON.stringify({ ok: false, fails });
+  const r = b.svg_group.getBoundingClientRect();
+  const hit0 = document.elementFromPoint(r.left + 20, r.top + 16);
+  fireM(hit0 || b.svg_group, 'mousedown', r.left + 20, r.top + 16, 1);
+  await sleep(40);
+  fireM(hit0 || b.svg_group, 'mouseup', r.left + 20, r.top + 16, 0);
+  await sleep(150);
+  ok(ws.runtime_data.selected && ws.runtime_data.selected.id === b.id, '未选中要复制的积木');
+  key(67, 'c');
+  await sleep(140);
+  ok(!!ws.runtime_data.clipboard.get_content(), 'Ctrl+C 没复制到剪贴板');
+  const pasteAt = async (mx, my) => {
+    fireM(document.body, 'mousemove', mx, my, 0);
+    await sleep(35);
+    const before = new Set(ws.get_all_blocks().map((x) => x.id));
+    key(86, 'v');
+    await sleep(240);
+    const added = ws.get_all_blocks().filter((x) => !before.has(x.id) && !x.parent_id);
+    if (!added[0]) return null;
+    const rr = added[0].svg_group.getBoundingClientRect();
+    return { id: added[0].id, xy: Array.from(added[0].get_relative_to_surface_xy()), rect: [rr.left, rr.top, rr.width, rr.height] };
+  };
+  const near = (p, exp, tol) => p && Math.abs(p.xy[0] - exp.x) <= tol && Math.abs(p.xy[1] - exp.y) <= tol;
+  const cursorNearCorner = (p, mx, my) => p && (mx - p.rect[0]) >= -4 && (mx - p.rect[0]) <= 60 && (my - p.rect[1]) >= -4 && (my - p.rect[1]) <= 40;
+  // 1) 鼠标在画布中间：第一块落在鼠标处
+  const tx = Math.round(sr.left + sr.width * 0.5), ty = Math.round(sr.top + sr.height * 0.45);
+  const exp1 = pointOf(tx, ty);
+  const p1 = await pasteAt(tx, ty);
+  ok(!!p1, 'Ctrl+V 没有生成积木');
+  ok(near(p1, exp1, 2.5), '第一块没落在鼠标处: ' + JSON.stringify(p1 && p1.xy) + ' 期望 ' + JSON.stringify(exp1));
+  ok(cursorNearCorner(p1, tx, ty), '鼠标不在粘贴出的积木左上角附近: ' + JSON.stringify(p1 && p1.rect));
+  // 2) 鼠标不动连按：按原步长 (48, 96) 右下偏移
+  const p2 = await pasteAt(tx, ty);
+  const p3 = await pasteAt(tx, ty);
+  ok(!!p2 && !!p3 && p2.id !== p1.id && p3.id !== p2.id, '连续粘贴没有生成新积木');
+  if (p1 && p2 && p3) {
+    const d12 = [p2.xy[0] - p1.xy[0], p2.xy[1] - p1.xy[1]];
+    const d23 = [p3.xy[0] - p2.xy[0], p3.xy[1] - p2.xy[1]];
+    ok(Math.abs(d12[0] - 48) <= 0.1 && Math.abs(d12[1] - 96) <= 0.1, '第二次粘贴偏移不是 (48,96): ' + JSON.stringify(d12));
+    ok(Math.abs(d23[0] - 48) <= 0.1 && Math.abs(d23[1] - 96) <= 0.1, '第三次粘贴偏移不是 (48,96): ' + JSON.stringify(d23));
+  }
+  // 3) 撤销最后一块后再粘贴：补回原来的位置（链尾剪掉）
+  document.body.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ctrlKey: true, keyCode: 90, which: 90, key: 'z' }));
+  await sleep(300);
+  const p4 = await pasteAt(tx, ty);
+  ok(!!p4 && !!p3 && Math.abs(p4.xy[0] - p3.xy[0]) <= 2 && Math.abs(p4.xy[1] - p3.xy[1]) <= 2, '撤销后再粘贴没补回第三格: ' + JSON.stringify([p3 && p3.xy, p4 && p4.xy]));
+  // 4) 鼠标换到另一处：重新贴鼠标
+  const nx = Math.round(sr.left + sr.width * 0.72), ny = Math.round(sr.top + sr.height * 0.68);
+  const expN = pointOf(nx, ny);
+  const p5 = await pasteAt(nx, ny);
+  ok(near(p5, expN, 2.5), '换鼠标位置后没落在新鼠标处: ' + JSON.stringify(p5 && p5.xy) + ' 期望 ' + JSON.stringify(expN));
+  ok(cursorNearCorner(p5, nx, ny), '鼠标不在新粘贴积木左上角附近');
+  // 5) 鼠标停在原积木原位（与已有积木完全重叠）：仍贴在鼠标处，不被挤开（旧逻辑检测到位置相同会 +48,+96）
+  const ctm = svg.getScreenCTM();
+  const org = b.get_relative_to_surface_xy();
+  const sp = svg.createSVGPoint();
+  const st = svg.style.transform || svg.getAttribute('transform') || '';
+  const tm = st.match(/translate\\(\\s*([+-]?\\d*\\.?\\d+)[^,]*,\\s*([+-]?\\d*\\.?\\d+)/);
+  const trv = tm ? { x: +tm[1], y: +tm[2] } : { x: 0, y: 0 };
+  const ro = ws.get_origin_offset_in_pixels();
+  sp.x = org[0] * ws.scale + ro[0] - trv.x;
+  sp.y = org[1] * ws.scale + ro[1] - trv.y;
+  const cp = sp.matrixTransform(ctm);
+  const hx = Math.round(cp.x), hy = Math.round(cp.y);
+  const expH = pointOf(hx, hy);
+  const p6 = await pasteAt(hx, hy);
+  ok(near(p6, expH, 2.5), '悬停在已有积木原位粘贴被挤开: ' + JSON.stringify(p6 && p6.xy) + ' 期望 ' + JSON.stringify(expH));
+  const snap = U.snapshot();
+  ok(snap.paste.bumped >= 2 && snap.err === '', '粘贴计数/snapshot 异常: ' + JSON.stringify(snap));
+  return JSON.stringify({ ok: fails.length === 0, fails });
+})()`;
+
+// 搜索结果跳转：目标在不同角色且该角色积木很多（触发加载遮罩）时，一次点击就应到位并高亮
+const PROBE_UX_JUMP = `(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const fails = [];
+  const ok = (cond, msg) => { if (!cond) fails.push(msg); };
+  const ws = Blockly.mainWorkspace;
+  const U = window.__k4pUx;
+  ok(!!U && U.snapshot().on, 'ux 未装载');
+  if (!U) return JSON.stringify({ ok: false, fails });
+  const inputs = Array.from(document.querySelectorAll('[class*="actor_item"] input'));
+  const small = inputs.find((i) => i.value === '血条');
+  ok(!!small, '找不到血条角色入口: ' + JSON.stringify(inputs.map((i) => i.value)));
+  if (small) {
+    const item = small.closest('[class*="actor_item"]') || small.parentElement;
+    const img = item.querySelector('[class*="entity_img"]') || item;
+    const r = img.getBoundingClientRect();
+    const x = r.left + r.width / 2, y = r.top + r.height / 2;
+    for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+      img.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y, button: 0, buttons: type.indexOf('down') >= 0 ? 1 : 0 }));
+    }
+    for (let k = 0; k < 120; k++) { await sleep(250); if (ws.get_all_blocks().length === 118) break; }
+  }
+  ok(ws.get_all_blocks().length === 118, '切换到血条角色失败: ' + ws.get_all_blocks().length);
+  const entry = document.querySelector('[class*="entry_btn_wrap"]');
+  if (entry) entry.click();
+  await sleep(450);
+  const input = document.querySelector('[class*="header-input"] input');
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+  setter.call(input, '玩家移动');
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  await sleep(180);
+  const icon = document.querySelector('[class*="header-input"] [class*="search_icon"]') || document.querySelector('[class*="search_icon"]');
+  icon.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  let rw = null;
+  for (let k = 0; k < 200; k++) {
+    await sleep(200);
+    rw = document.querySelector('[class*="result_wrap"]');
+    if (!rw) continue;
+    const loading = rw.querySelector('[class*="loading--"]');
+    const cards = rw.querySelectorAll('#search_result_item').length;
+    const nores = rw.querySelectorAll('[class*="no_result_bg--"]').length;
+    if (!loading && (cards > 0 || nores > 0)) { await sleep(200); break; }
+  }
+  const items = rw ? Array.from(rw.querySelectorAll('#search_result_item')) : [];
+  ok(items.length > 0, '搜索结果为空或面板未出现');
+  if (items.length) {
+    const row = items.find((r) => (r.innerText || '').includes('定义函数')) || items[0];
+    row.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: window }));
+    row.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, view: window }));
+    row.click();
+    const armed = U.snapshot().jump;
+    ok(armed.armed >= 1, '跨角色点击结果应进入延迟跳转等待: ' + JSON.stringify(armed));
+    let def = null;
+    for (let k = 0; k < 160; k++) {
+      await sleep(250);
+      try { def = ws.get_block_by_id('zngEmElZGDAPe8OLYJ3t'); } catch (e) {}
+      if (def && ws.get_all_blocks().length === 7261) break;
+    }
+    await sleep(700);
+    ok(!!def && ws.get_all_blocks().length === 7261, '第一次点击搜索结果后未切到目标角色/目标积木（等待超时）: ' + ws.get_all_blocks().length);
+    const js = U.snapshot().jump;
+    ok(js.focused >= 1, '目标积木未执行聚焦: ' + JSON.stringify(js));
+    if (def) {
+      const r = def.svg_group.getBoundingClientRect();
+      const sr = ws.get_parent_svg().getBoundingClientRect();
+      ok(r.width > 0 && r.height > 0, '目标积木没有尺寸');
+      ok(r.right > sr.left && r.left < sr.right && r.bottom > sr.top && r.top < sr.bottom,
+        '目标积木没有滚动到视口内: ' + JSON.stringify([r.left, r.top, r.width, r.height]) + ' / ' + JSON.stringify([sr.left, sr.top, sr.width, sr.height]));
+      const path = def.svg_path || def.svg_group.querySelector('.blocklyPath');
+      const hl = !!(def.svg_group.querySelector('#globalSearchAnimation') || (path && path.getAttribute('filter')) || def.svg_group.getAttribute('filter'));
+      ok(hl, '目标积木未加搜索高亮样式');
+    }
+  }
+  const s = U.snapshot();
+  ok(s.err === '', 'ux snapshot 异常：' + JSON.stringify(s));
+  return JSON.stringify({ ok: fails.length === 0, fails });
+})()`;
+
 function parse_probe_value(stdout) {
   const lines = stdout.split(/\r?\n/);
   const ln = lines.find((l) => /inject → /.test(l));
@@ -601,18 +1125,75 @@ function parse_probe_value(stdout) {
   }
 }
 
-function run_case(name, work, scriptSrc, exe) {
+function run_case(name, work, scriptSrc, exe, readyExpr) {
   const sp = path.join(ROOT, '_tmp', '_t_' + name + '.js');
   fs.writeFileSync(sp, scriptSrc);
   const ed = path.join(ROOT, '_probe', 'ed.js');
   const r = spawnSync(process.execPath, [
-    ed, '--nogpu', '--exe=' + exe, '--file=' + work, '--ready', '--settle=400', '--inject=' + sp,
-  ], { cwd: ROOT, encoding: 'utf8', timeout: 90000 });
+    ed, '--nogpu', '--exe=' + exe, '--file=' + work, readyExpr ? '--ready=' + readyExpr : '--ready', '--settle=400', '--inject=' + sp,
+  ], { cwd: ROOT, encoding: 'utf8', timeout: 150000 });
   if (r.error) { record('behave.' + name, false, String(r.error.message || r.error)); return; }
   const parsed = parse_probe_value((r.stdout || '') + (r.stderr || ''));
   if (parsed.parseErr) { record('behave.' + name, false, parsed.parseErr); return; }
   record('behave.' + name, !!parsed.ok, parsed.ok ? '' : (parsed.fails || []).join('；'));
 }
+
+// 拖动积木时吸附预览（插入标记）不能被 cull 按旧坐标隐藏
+const PROBE_CULL_DRAG = `(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const fails = [];
+  const ok = (cond, msg) => { if (!cond) fails.push(msg); };
+  const ws = Blockly.mainWorkspace;
+  window.__k4pCull.minBlocks = 0;
+  window.__k4pCull.kick();
+  // 探针默认最小化窗口，rAF 只有十几 Hz；裁剪还要等 every=6 的节流，等久一点
+  await sleep(1500);
+  const snap0 = window.__k4pCull.snapshot();
+  ok(snap0.applied, 'cull 未生效');
+  const all = ws.get_all_blocks();
+  const warp = all.find((b) => b.type === 'warp');
+  const target = ws.get_block_by_id('k4pCullDragTarget001x');
+  ok(!!warp && !!target, '测试积木缺失');
+  if (!warp || !target) return JSON.stringify({ ok: false, fails });
+  const c = ws.get_canvas(), m = c.getScreenCTM();
+  const scr = (cn) => { const xy = cn.get_xy(); return { x: m.a * xy[0] + xy[1] * m.c + m.e, y: m.b * xy[0] + m.d * xy[1] + m.f }; };
+  const vr = ws.get_parent_svg().getBoundingClientRect();
+  const curXY = target.get_relative_to_surface_xy();
+  target.move_by([(vr.left + vr.width * 0.68 - m.e) / m.a - curXY[0], (vr.top + vr.height * 0.72 - m.f) / m.d - curXY[1]]);
+  window.__k4pCull.kick();
+  await sleep(250);
+  const wr = warp.svg_group.getBoundingClientRect();
+  const sx = wr.left + 40, sy = wr.top + 16;
+  const wn = scr(warp.next_connection), tp = scr(target.previous_connection);
+  const tx = sx + (tp.x - wn.x), ty = sy + (tp.y - wn.y);
+  const fire = (el, type, x, y, buttons) => el.dispatchEvent(new MouseEvent(type, {
+    bubbles: true, cancelable: true, view: window, clientX: x, clientY: y, button: 0, buttons: buttons,
+  }));
+  fire(warp.svg_group, 'mousedown', sx, sy, 1);
+  for (let i = 1; i <= 12; i++) {
+    fire(document.body, 'mousemove', Math.round(sx + (tx - sx) * i / 12), Math.round(sy + (ty - sy) * i / 12), 1);
+    await sleep(15);
+  }
+  window.__k4pCull.kick();
+  await sleep(150);
+  const markers = ws.get_all_blocks().filter((b) => b.is_insertion_marker && b.is_insertion_marker());
+  const used = markers.find((b) => b.svg_group.getAttribute('visibility') === 'visible' && b.svg_group.getBoundingClientRect().width > 0);
+  ok(!!used, '吸附预览未出现（可见的插入标记不存在）');
+  if (used) {
+    const el = used.svg_group;
+    const cs = getComputedStyle(el);
+    ok(el.style.display !== 'none' && el.getAttribute('data-k4pcull') !== '1' && cs.display !== 'none', '吸附预览被裁剪隐藏');
+    ok(getComputedStyle(target.svg_group).display !== 'none', '被吸附的目标积木被裁剪隐藏');
+  }
+  const snap1 = window.__k4pCull.snapshot();
+  const buildsAtDrag = snap1.builds;
+  fire(document.body, 'mouseup', tx, ty, 0);
+  await sleep(300);
+  const snap2 = window.__k4pCull.snapshot();
+  ok(!ws.get_all_blocks().some((b) => b.is_insertion_marker && b.is_insertion_marker()), '松手后插入标记未清理');
+  ok(snap2.builds > buildsAtDrag || snap2.blocks === ws.get_all_blocks().length, '松手后未重建裁剪表');
+  return JSON.stringify({ ok: fails.length === 0, fails });
+})()`;
 
 function check_behavior() {
   console.log('\n[4/4] 行为回归（探针副本）');
@@ -629,12 +1210,30 @@ function check_behavior() {
     return;
   }
   let vselWork = '';
-  if (!opt.only || opt.only.some((n) => n.indexOf('vsel') === 0)) {
+  if (!opt.only || opt.only.some((n) => n.indexOf('vsel') === 0 || n === 'mut_lgv' || n === 'ux_wheel')) {
     try {
       vselWork = ensure_vsel_work();
       record('behave.vsel-work', true, path.basename(vselWork));
     } catch (e) {
       record('behave.vsel-work', false, String(e.message || e));
+    }
+  }
+  let cullWork = '';
+  if (!opt.only || opt.only.includes('cull_drag')) {
+    try {
+      cullWork = ensure_cull_work();
+      record('behave.cull-work', true, path.basename(cullWork));
+    } catch (e) {
+      record('behave.cull-work', false, String(e.message || e));
+    }
+  }
+  let uxJumpWork = '';
+  if (!opt.only || opt.only.includes('ux_jump')) {
+    try {
+      uxJumpWork = ensure_ux_jump_work();
+      record('behave.ux-jump-work', true, path.basename(uxJumpWork));
+    } catch (e) {
+      record('behave.ux-jump-work', false, String(e.message || e));
     }
   }
   const cases = [
@@ -645,11 +1244,22 @@ function check_behavior() {
     { name: 'vsel_kbd', work: vselWork, src: PROBE_KBD },
     { name: 'vsel_del', work: vselWork, src: PROBE_DEL },
     { name: 'sbar_hot', work: path.join(ROOT, '_probe', 'chipmunk2d.bcm4'), src: PROBE_SBAR },
+    { name: 'sbar_zoom', work: path.join(ROOT, '_probe', 'chipmunk2d.bcm4'), src: PROBE_SBAR_ZOOM },
+    { name: 'mut_lgv', work: vselWork, src: PROBE_MUT_LGV },
+    { name: 'cull_drag', work: cullWork, src: PROBE_CULL_DRAG },
+    { name: 'ux_flyout', work: path.join(ROOT, '_probe', 'var3.bcm4'), src: PROBE_UX_FLYOUT },
+    { name: 'ux_rename', work: path.join(ROOT, '_probe', 'var3.bcm4'), src: PROBE_UX_RENAME },
+    { name: 'ux_paste', work: path.join(ROOT, '_probe', 'var3.bcm4'), src: PROBE_UX_PASTE },
+    { name: 'ux_wheel', work: vselWork, src: PROBE_UX_WHEEL },
+    {
+      name: 'ux_jump', work: uxJumpWork, src: PROBE_UX_JUMP,
+      ready: "(function(){try{var ws=Blockly.mainWorkspace;if(!ws||!ws.get_all_blocks)return 'WAIT';var n=ws.get_all_blocks().length;return n>=7000?'DONE':'WAIT'}catch(e){return 'WAIT'}})()",
+    },
   ];
   for (const c of cases) {
     if (opt.only && !opt.only.includes(c.name)) continue;
     if (!c.work || !fs.existsSync(c.work)) { record('behave.' + c.name, false, '缺测试作品：' + (c.work || '?')); continue; }
-    run_case(c.name, c.work, c.src, exe);
+    run_case(c.name, c.work, c.src, exe, c.ready);
   }
 }
 

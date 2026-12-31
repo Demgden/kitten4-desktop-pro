@@ -108,8 +108,22 @@
     }
   }
 
+  var dragBlock = false; // 正在拖动积木（含从积木栏拖出）：冻结裁剪，等松手再重建
+  function gestureBlockDrag() {
+    try {
+      if (!ws) return false;
+      var g = ws.current_gesture_;
+      if (g && g.is_dragging_block) return true;
+      var fl = ws.get_flyout ? ws.get_flyout() : ws.flyout_;
+      var fg = fl && fl.current_gesture_;
+      if (fg && fg.is_dragging_block) return true;
+    } catch (e) {}
+    return false;
+  }
   function on_change(e) {
     var t = e && e.type;
+    if (t === 'start_drag') dragBlock = true;
+    else if (t === 'end_drag') { dragBlock = false; dirty = true; }
     if (t && IGNORE[t]) return;
     if (down) { pending = true; return; }
     dirty = true;
@@ -177,6 +191,14 @@
       }
     }
     var b = el.__k4pB;
+    // 插入标记（拖动时的吸附预览块）不进裁剪表：它在拖动过程中创建/移动/隐藏，坐标都是瞬时的；
+    // 一旦按旧坐标被 display:none，就会连它下面临时挂着的目标积木一起藏掉。
+    // 这里不登记标记本身，但继续带着它的偏移走进子树，保证目标积木仍被正常覆盖/显示。
+    if (b && b.is_insertion_marker && b.is_insertion_marker()) {
+      var mk = el.children;
+      for (var m = 0; m < mk.length; m++) if (isBlockEl(mk[m])) walkBuild(mk[m], x, y, pid);
+      return;
+    }
     var w = (b && b.width) || 0;
     var h = (b && b.height) || 0;
     var i = flat.length;
@@ -282,6 +304,9 @@
   function step() {
     if (!R.on) return;
     if (!pick()) return;
+    // 拖动积木期间几何是瞬时的（插入标记、预览把目标栈偏移、被拖积木离开原树），
+    // 裁剪表里的坐标已经不对， rebuild/run 都可能把正在吸附的预览积木错误藏掉 → 整体冻结，松手后重建。
+    if (dragBlock || gestureBlockDrag()) return;
 
     if (dirty || !flat) {
       dirty = false;
@@ -330,8 +355,15 @@
   var pending = false;
   function release() {
     down = false;
-    if (pending) { pending = false; dirty = true; return; }
-    verifyLight();
+    if (pending) { pending = false; dirty = true; }
+    else if (dragBlock || gestureBlockDrag()) dirty = true;
+    else verifyLight();
+    if (dragBlock || gestureBlockDrag()) {
+      // 兜底：正常情况下 mouseup 里的 end_drag 已经清掉 dragBlock；万一没收到也要解冻
+      setTimeout(function () {
+        if (dragBlock && !gestureBlockDrag()) { dragBlock = false; dirty = true; }
+      }, 0);
+    }
   }
   window.addEventListener('pointerdown', function () { down = true; }, true);
   window.addEventListener('pointerup', release, true);
