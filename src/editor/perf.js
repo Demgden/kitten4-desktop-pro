@@ -9,6 +9,7 @@
  *      原实现每层递归都把整棵子树的条目合并进父对象，一条 5000 块的链就是
  *      1250 万次属性拷贝（实测一次序列化 229ms，而且每改一个值就触发一次）。
  *      这里改成「每块只序列化自己」+ 迭代遍历，一次约 20~30ms，输出完全一致。
+ *      独立（全局）注释不在任何块里，单独补一遍 get_top_comments() 写进 comments。
  *   2) 不改动建块 / 渲染流程 —— 那两块的行为与官方一致，避免出现新的怪问题。
  *   3) 提供 window.__k4pPerf.snapshot() 方便自测（不影响功能）。
  * ==========================================================================*/
@@ -85,6 +86,22 @@
           if (cb) stack.push(cb);
         }
         if ((guard += 1) > 400000) break;
+      }
+
+      // 独立（全局）注释不在任何块的 block_to_json 结果里，之前漏掉了：
+      // 任何走 workspace_to_json 的地方（保存、搜索/广播等）都会把它们丢掉。
+      var topsC = [];
+      try { topsC = ws.get_top_comments(false) || []; } catch (e) {}
+      for (var q = 0; q < topsC.length; q++) {
+        var tc = topsC[q];
+        if (!tc || !tc.id || out.comments[tc.id]) continue;
+        try {
+          out.comments[tc.id] = J.comment_to_json(tc);
+        } catch (e) {
+          // 单个注释序列化失败就退回官方实现，宁可慢也别丢数据
+          perf.serializeMs = performance.now() - t0;
+          return origW2J.call(J, ws);
+        }
       }
 
       perf.serializeMs = performance.now() - t0;

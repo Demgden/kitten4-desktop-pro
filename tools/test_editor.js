@@ -1105,6 +1105,148 @@ const PROBE_UX_JUMP = `(async () => {
   return JSON.stringify({ ok: fails.length === 0, fails });
 })()`;
 
+// 注释坐标稳定性：加载/重渲染/切角色回读都不应让注释漂移；独立注释不能被 workspace_to_json 丢掉
+const PROBE_UX_COMMENT = `(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const fails = [];
+  const ok = (cond, msg) => { if (!cond) fails.push(msg); };
+  const ws = Blockly.mainWorkspace;
+  const b = ws.get_top_blocks().find((x) => x.type === 'start_on_click') || ws.get_top_blocks()[0];
+  ok(!!b, '测试作品里找不到积木');
+  if (!b) return JSON.stringify({ ok: false, fails });
+  const bid = b.id;
+  const near = (a, c, t) => Array.isArray(a) && Array.isArray(c) && Math.abs(a[0] - c[0]) <= t && Math.abs(a[1] - c[1]) <= t;
+  const fire = (el, type, x, y, buttons) => el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y, button: 0, buttons: buttons || 0 }));
+  b.set_comment_text('cmt-pos');
+  b.comment.init_svg();
+  await sleep(200);
+  const cm = b.comment;
+  ok(!!cm, '块注释创建失败');
+  if (!cm) return JSON.stringify({ ok: false, fails });
+  const cid = cm.id;
+  cm.set_relative_position([1000, 30]);
+  cm.reposition();
+  // 模拟加载/渲染中途块宽瞬时变化：旧逻辑会把 relative_position_ 改掉，新逻辑必须保持不动
+  const realW = b.first_row_width || 150;
+  b.first_row_width = 110;
+  cm.reposition();
+  b.first_row_width = realW;
+  cm.reposition();
+  b.render(false);
+  await sleep(80);
+  ok(near(Array.from(cm.relative_position_), [1000, 30], 0.01), '块宽瞬时变化后注释相对坐标被改动: ' + JSON.stringify(Array.from(cm.relative_position_)));
+  // 拖动注释后位置变化、序列化一致
+  const rel0 = Array.from(cm.relative_position_);
+  const x0 = 400, y0 = 300;
+  fire(cm.svg_group, 'mousedown', x0, y0, 1);
+  await sleep(40);
+  for (let i = 1; i <= 8; i++) { fire(document.body, 'mousemove', x0 + i * 12, y0 + i * 9, 1); await sleep(20); }
+  fire(document.body, 'mouseup', x0 + 96, y0 + 72, 0);
+  await sleep(350);
+  ok(b.comment === cm, '拖动注释后注释对象被替换/重置');
+  const rel1 = Array.from(cm.relative_position_);
+  ok(rel1[0] - rel0[0] > 40, '拖动注释没有移动: ' + JSON.stringify([rel0, rel1]));
+  const json = Blockly.json.workspace_to_json(ws);
+  ok(!!json.comments[cid] && near(json.comments[cid].location, rel1, 0.01), 'workspace_to_json 里注释位置不是拖后的值: ' + JSON.stringify(json.comments[cid] && json.comments[cid].location));
+  // 拖动带注释的积木：注释应跟着积木走，相对坐标不应变形
+  {
+    const p0 = Array.from(b.get_relative_to_surface_xy());
+    const c0 = Array.from(cm.get_relative_to_surface_xy());
+    const rr = b.svg_group.getBoundingClientRect();
+    const bx = rr.left + 30, by = rr.top + 20;
+    const bh = document.elementFromPoint(bx, by);
+    fire(bh || b.svg_group, 'mousedown', bx, by, 1);
+    await sleep(40);
+    for (let i = 1; i <= 8; i++) { fire(document.body, 'mousemove', bx + i * 15, by + i * 12, 1); await sleep(20); }
+    fire(document.body, 'mouseup', bx + 120, by + 96, 0);
+    await sleep(400);
+    const p1 = Array.from(b.get_relative_to_surface_xy());
+    const c1 = Array.from(cm.get_relative_to_surface_xy());
+    const bd = [p1[0] - p0[0], p1[1] - p0[1]], cd = [c1[0] - c0[0], c1[1] - c0[1]];
+    ok(Math.abs(bd[0]) > 30 && Math.abs(cd[0] - bd[0]) <= 2 && Math.abs(cd[1] - bd[1]) <= 2, '拖积木后注释没跟住积木: 块 ' + JSON.stringify(bd) + ' 注释 ' + JSON.stringify(cd));
+    ok(near(Array.from(cm.relative_position_), rel1, 0.01), '拖积木后注释相对坐标变形: ' + JSON.stringify(Array.from(cm.relative_position_)) + ' 期望 ' + JSON.stringify(rel1));
+  }
+  // 拖动带注释的积木：注释应跟着积木走，相对坐标不应变形
+  {
+    const p0 = Array.from(b.get_relative_to_surface_xy());
+    const c0 = Array.from(cm.get_relative_to_surface_xy());
+    const rr = b.svg_group.getBoundingClientRect();
+    const bx = rr.left + 30, by = rr.top + 20;
+    const bh = document.elementFromPoint(bx, by);
+    fire(bh || b.svg_group, 'mousedown', bx, by, 1);
+    await sleep(40);
+    for (let i = 1; i <= 8; i++) { fire(document.body, 'mousemove', bx + i * 15, by + i * 12, 1); await sleep(20); }
+    fire(document.body, 'mouseup', bx + 120, by + 96, 0);
+    await sleep(400);
+    const p1 = Array.from(b.get_relative_to_surface_xy());
+    const c1 = Array.from(cm.get_relative_to_surface_xy());
+    const bd = [p1[0] - p0[0], p1[1] - p0[1]], cd = [c1[0] - c0[0], c1[1] - c0[1]];
+    ok(Math.abs(bd[0]) > 30 && Math.abs(cd[0] - bd[0]) <= 2 && Math.abs(cd[1] - bd[1]) <= 2, '拖积木后注释没跟住积木: 块 ' + JSON.stringify(bd) + ' 注释 ' + JSON.stringify(cd));
+    ok(near(Array.from(cm.relative_position_), rel1, 0.01), '拖积木后注释相对坐标变形: ' + JSON.stringify(Array.from(cm.relative_position_)) + ' 期望 ' + JSON.stringify(rel1));
+  }
+  // 独立（全局）注释也要能序列化
+  const gc = ws.new_workspace_comment({ x: 300, y: 200 });
+  gc.init_svg();
+  await sleep(200);
+  const gLoc = Array.from(gc.get_location());
+  const j2 = Blockly.json.workspace_to_json(ws);
+  ok(!!j2.comments[gc.id], 'workspace_to_json 丢了独立（全局）注释');
+  // 重载工作区（模拟切角色回读文档）：块注释位置应保持拖后的值，独立注释也在
+  ws.clear();
+  Blockly.json.json_to_workspace(j2, ws);
+  await sleep(900);
+  const b1 = ws.get_block_by_id(bid);
+  ok(!!(b1 && b1.comment), '重载后块注释不见了');
+  const rel2 = b1 && b1.comment ? Array.from(b1.comment.relative_position_) : null;
+  ok(near(rel2, rel1, 0.5), '重载后注释位置回退/漂移: ' + JSON.stringify(rel2) + ' 期望 ' + JSON.stringify(rel1));
+  const g2 = ws.get_top_comments(false).find((c) => c.id === gc.id);
+  ok(!!g2 && near(g2 ? Array.from(g2.get_location()) : null, gLoc, 0.5), '重载后独立注释丢失或位置变化: ' + JSON.stringify(g2 ? Array.from(g2.get_location()) : null));
+  return JSON.stringify({ ok: fails.length === 0, fails });
+})()`;
+
+// 画板保存造型：多造型角色点「完成」时保存链路不应再出现与造型数成正比的长任务
+const PROBE_UX_STYLESAVE = `(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const fails = [];
+  const ok = (cond, msg) => { if (!cond) fails.push(msg); };
+  const items = Array.from(document.querySelectorAll('.actor_item--3CsCo'));
+  const ti = items.find((el) => { const i = el.querySelector('input'); return i && i.value === 'mob显示'; }) || items[0];
+  ok(!!ti, '找不到 mob显示 角色入口');
+  if (!ti) return JSON.stringify({ ok: false, fails });
+  const wrap = ti.querySelector('.entity_wrap') || ti;
+  wrap.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: window, clientX: 0, clientY: 0, button: 0 }));
+  wrap.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, view: window, clientX: 0, clientY: 0, button: 0 }));
+  await sleep(3200);
+  const spread = ti.querySelector('[class*="spread_icon"]');
+  if (spread) { spread.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: window })); spread.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window })); }
+  await sleep(1000);
+  const n = document.querySelectorAll('.style-item').length;
+  ok(n === 67, '造型面板数量不对: ' + n);
+  const sel = document.querySelector('.style_item_selected') || document.querySelector('.style-item');
+  const icons = sel ? Array.from(sel.querySelectorAll('.icon--VXbNI')) : [];
+  const ic = icons.find((el) => /bianji/.test(el.innerHTML)) || icons[1];
+  ok(!!ic, '找不到画板编辑按钮');
+  if (ic) ic.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: window }));
+  let w = null;
+  for (let i = 0; i < 200; i++) { await sleep(50); w = document.getElementById('PaintEditorWrapper'); if (w && w.style.visibility !== 'hidden' && w.querySelector('canvas')) break; }
+  ok(!!(w && w.querySelector('canvas')), '画板没打开');
+  await sleep(2200);
+  const btn = document.querySelector('button[data-report-click="画板-完成次数"]');
+  ok(!!btn, '找不到画板完成按钮');
+  const longs = [];
+  try { new PerformanceObserver((l) => { for (const e of l.getEntries()) longs.push(Math.round(e.duration)); }).observe({ entryTypes: ['longtask'] }); } catch (e) {}
+  const t0 = performance.now();
+  let tHide = -1;
+  if (btn) btn.click();
+  for (let i = 0; i < 150; i++) { await sleep(20); w = document.getElementById('PaintEditorWrapper'); if (!w || w.style.visibility === 'hidden') { tHide = Math.round(performance.now() - t0); break; } }
+  ok(tHide >= 0, '点击完成后画板未关闭: ' + tHide);
+  await sleep(500);
+  const worst = longs.length ? Math.max.apply(null, longs) : 0;
+  ok(worst < 600, '保存造型仍有长任务: ' + worst + 'ms (all ' + JSON.stringify(longs) + ')');
+  ok(!!Blockly.mainWorkspace && Blockly.mainWorkspace.get_all_blocks().length > 0, '保存后工作区异常');
+  return JSON.stringify({ ok: fails.length === 0, fails, tHide, longs });
+})()`;
+
 function parse_probe_value(stdout) {
   const lines = stdout.split(/\r?\n/);
   const ln = lines.find((l) => /inject → /.test(l));
@@ -1254,6 +1396,11 @@ function check_behavior() {
     {
       name: 'ux_jump', work: uxJumpWork, src: PROBE_UX_JUMP,
       ready: "(function(){try{var ws=Blockly.mainWorkspace;if(!ws||!ws.get_all_blocks)return 'WAIT';var n=ws.get_all_blocks().length;return n>=7000?'DONE':'WAIT'}catch(e){return 'WAIT'}})()",
+    },
+    { name: 'ux_comment', work: path.join(ROOT, '_probe', 'var3.bcm4'), src: PROBE_UX_COMMENT },
+    {
+      name: 'ux_stylesave', work: path.join(ROOT, '_probe', 'petal_only.bcm4'), src: PROBE_UX_STYLESAVE,
+      ready: "(function(){try{var ws=Blockly.mainWorkspace;if(!ws||!ws.get_all_blocks)return 'WAIT';var lw=document.querySelector('#kitten-loader-wrap');if(lw&&getComputedStyle(lw).display!=='none')return 'WAIT';return ws.get_all_blocks().length>=3000?'DONE':'WAIT'}catch(e){return 'WAIT'}})()",
     },
   ];
   for (const c of cases) {

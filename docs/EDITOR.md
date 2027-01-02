@@ -5,7 +5,7 @@
 整份复制到 `dist/Kitten4编辑器/`，再用 `tools/patch_editor.js` 改掉几个热点。
 **功能与安装版完全一致**，安装版本身一行不动。
 
-产物目录里还有一份面向使用者的 `【优化说明】.txt`（22 条，含怎么关掉每一项）。
+产物目录里还有一份面向使用者的 `【优化说明】.txt`（24 条，含怎么关掉每一项）。
 
 ---
 
@@ -30,6 +30,8 @@
 | 首次打开变量/列表积木栏就能抓积木 | 顶部面板 `foreignObject` 的命中区比可见 HTML 大 1.111 倍，首次打开还排在积木后面，挡住第一个积木中心；样式让 `foreignObject` 不接收指针、只有可见面板内容可点 |
 | 拖函数头不再误触重命名 | 函数定义积木 NAME 字段在 `mouseup` 上弹重命名框；bundle 补丁检查手势拖动距离/正在拖动就跳过，原地点击仍可改名 |
 | 搜索结果跨角色一次点到位 | `decide_jump` 原来切换角色后立刻按块 id 定位（重角色异步加载还没完，找不到就丢）；改为 `__k4pJumpWhenReady` 等目标积木出现后定位+高亮 |
+| 注释拖动后切角色不再回退/变形 | 块注释 `reposition` 原来只要块宽 `first_row_width` 和上次记录的 `parent_width_` 不同就把 `relative_position_` 平移一个差值；加载/渲染中间块宽是瞬时值（子块没画完时 110，画完 496），每次重载工作区（切角色）或拖积木重渲染都会把注释偷偷挪 386px，且这种修改不发事件、文档里还是旧坐标 → 切角色回来像回退/变形。现在 `reposition` 只跟随父块平移、不改相对坐标，位置以拖出来/存档里的值为准 |
+| 画板保存造型不随造型数变卡 | 画板点「完成」时原来对角色全部造型逐个算 JS MD5（~1MB/s）判断图片有没有变，并且无条件给每个造型发一条 `rotate_center` 文档 op（每条触发一次状态全量深合并）；67 个造型会卡近 1 秒。现在未改动的造型直接比 base64 字符串（同引用 O(1)），旋转中心只写变化过的造型，造型顺序/角色位置/当前造型没变也不再重复写文档 |
 | 以本地作品替换 | 「保存」旁加按钮，用本地 `.bcm4` 覆盖当前云端作品内容，`work_id` 不变 |
 | 关掉副本不丢工程 | 与安装版共用 `%APPDATA%\electron_for_kitten4`，因此两者不能同时开（单实例锁） |
 
@@ -1047,12 +1049,30 @@ bundle 里 9 处补丁都先判 `window.__k4pLoadOn !== false`，关掉即回原
 
 ---
 
+## 阶段 6o：注释位置漂移 + 画板保存造型随造型数变慢（仍在 `ux` 步骤，4 处 bundle 改动）
+
+用户反馈两块逻辑有洞，定位复现后一起修在 `UX_EDITS`（`?k4p_ux=0` 不影响这两项，属缺陷修复常开）：
+
+| 问题 | 根因 | 修法 |
+|---|---|---|
+| 移动注释后切角色又「变回去」；拖积木时注释位置也跟着变形 | 块注释 `WorkspaceComment.reposition` 里有段「块宽变化时把注释跟着右移」：`if(parent_width_ && parent_width_ !== first_row_width) relative_position_[0] += first_row_width - parent_width_`。加载/渲染时块宽会有中间值（`render_blocks_and_comments` 里子块没画完时 110，画完 496），第一次 `reposition` 记下 110、下一次看到 496 就按差值改相对坐标；实测 `petal_only` 的注释每次重载从 3941.77 漂到 4327.77（+386），拖完再切角色再漂一次。更糟的是 `reposition` 改坐标不发 `MOVE` 事件，文档/同步里还是旧位置，切角色重载后必然回到旧值±漂移 | `/*k4p-ux:cmtpos*/` 去掉 `reposition` 里的宽度差平移，只更新 `parent_width_` 并正常 `translate(parent + relative_position_)`；注释位置只由用户拖动/存档决定，块变宽不再推动注释，也不再有「工作区和文档坐标不一致」 |
+| 独立（全局）注释在保存/序列化里丢失 | `k4p-perf.js` 重写的 `workspace_to_json` 单遍收集只遍历 `get_top_blocks` 及子块（块注释在 `block_to_json` 的 `comments` 里），漏了 `ws.get_top_comments()`：独立注释不进 JSON，任何走它的地方（搜索/广播/保存等）都丢 | `src/editor/perf.js` 单遍收集末尾补 `get_top_comments(false)` 逐个 `comment_to_json` 写入 `out.comments`；单个失败仍退回官方实现 |
+| 造型越多，改完造型保存越卡（67 个造型点「完成」约 0.9~1.4s 主线程长任务） | 画板「完成」→ `Ft.u`（`vSpB` 的 `re`）遍历角色全部造型：① 对每个造型算一遍纯 JS MD5（`isVc` 逐字符 MD5，约 1MB/s；`petal_only` 的 `mob显示` 67 个造型共 649KB）判断改没改；② 不管变没变都给每个造型发一条 `rotate_center` 的 replace op；③ 再无条件发 `set_style_order` / `set_actor_rotate_center`（含 67 条中心 op）/ `set_current_style_id`。每条 `theatre/styles/:id/rotate_center` op 都会走一次路由回调 + dispatch `gt.cb({styles})`，触发 reducer 的 lodash 全量深合并（CPU 采样里全是 `mergeWith/baseClone`）——so 67 条 op 比 1 条多约 0.6~1.1s | `/*k4p-ux:stylesavemd5*/` 未改动判断改用 `cache[id].base64_url !== B`（未编辑时 `B` 就是缓存原串，同引用 O(1)；改过的字符串不同照旧上传并算 MD5 入缓存）；`/*k4p-ux:styletc*/` 只把 `rotate_center` 与文档里不同的造型放进 `w`（容差 1e-4）；`/*k4p-ux:stylesave*/` 造型顺序数组没变就不 `set_style_order`、`w` 空且角色 x/y 没变就不 `set_actor_rotate_center`、当前造型没变就不 `set_current_style_id`。实测 `mob显示`（67 造型）点完成长任务 902ms → 82ms，整体关闭耗时 ~960ms → 90ms（1 造型时原本 265ms，同样降到几十 ms） |
+
+验证：
+
+- `ux_comment`（var3，约 15s）：加载后注释 `relative_position_` 等于存档值；人为把块宽改成 110 再恢复并重渲染，相对坐标不变；拖动注释后 `workspace_to_json` 坐标一致；独立注释也在 JSON 里；`clear + json_to_workspace` 重载后块注释/独立注释位置都保持。另在 `petal_only`（计算器 7261 块）实测：拖注释前 3941.77→拖后 4048.44，切到花瓣再切回仍是 4048.44（修复前每次重载 +386）。
+- `ux_stylesave`（`petal_only`，约 25s）：切到 67 造型的 `mob显示` 打开画板点「完成」，记录 `longtask`：修复前最长 902~1358ms，修复后 82ms（用例阈值 600ms），画板正常关闭、工作区正常。
+- `tools/test_editor.js` 全部通过（27 个行为用例）。
+
+---
+
 ## 工作流测试工具：`tools/test_editor.js` + `_probe/ed.js --ready`
 
 `tools/test_editor.js`（只依赖 Node 内置模块）把每次改补丁后的固定流程串起来：
 
 ```bash
-node tools/test_editor.js                 # 全部：静态 + 行为回归（6 个 vsel + sbar / mut_lgv / cull_drag + 5 个 ux 自检用例）
+node tools/test_editor.js                 # 全部：静态 + 行为回归（6 个 vsel + sbar / mut_lgv / cull_drag + 7 个 ux 自检用例）
 node tools/test_editor.js --static        # 只做静态检查 + 官方备份重打比对 + --restore 清理（几秒）
 node tools/test_editor.js --only=vsel_var # 只跑指定行为用例
 node tools/test_editor.js --only=cull_drag # 只跑拖动吸附预览裁剪回归
@@ -1066,7 +1086,7 @@ node tools/test_editor.js --no-sync       # 不同步测试副本的 resources/a
   绕开本环境 NODE_OPTIONS 的 safe-delete 回收站 shim。）
 - **行为**：默认把 dist 的改动文件同步到 `_tmp/k4probe`（仅同步 4 个原文件 + `k4p-*.js` + `package.json` 改名为
   `electron_for_kitten4_probe` 避开单实例锁），生成测试作品 `_tmp/_t_vseltest.bcm4` 和自检探针到 `_tmp/_t_<case>.js`
-  （`vsel_list / vsel_var / vsel_misc / vsel_plain / vsel_kbd / vsel_del / sbar_hot / sbar_zoom / mut_lgv / cull_drag / ux_flyout / ux_rename / ux_paste / ux_wheel / ux_jump`，返回 `{ok, fails}`），
+  （`vsel_list / vsel_var / vsel_misc / vsel_plain / vsel_kbd / vsel_del / sbar_hot / sbar_zoom / mut_lgv / cull_drag / ux_flyout / ux_rename / ux_paste / ux_wheel / ux_jump / ux_comment / ux_stylesave`，返回 `{ok, fails}`），
   用 `_probe/ed.js --ready` 跑（`ux_jump` 用 `--ready=表达式` 等重角色加载完）；任一失败退出码 1。
   `ux_jump` 的测试作品 `_tmp/_t_uxjump.bcm4` 由 `_probe/petal_only.bcm4` 裁出只留「计算器」(7261)+「血条」(118) 并清理 groups。
 - `_probe/ed.js` 新增 `--ready`（也可 `--ready=判定表达式`）：轮询到 Blockly 工作区有积木（默认判定）后
@@ -1108,7 +1128,7 @@ node tools/patch_editor.js --restore               # 从 .k4p.bak 还原并删�
 | `vsel` | 变量/列表下拉选择面板加搜索框 + 方向键导航 + 退格屏蔽规则（1 处 bundle 标记 + 注入 `k4p-vsel.js`） | bundle + `src/editor/vsel.js` |
 | `sbar` | 积木区右/下滚动条热区扩到屏幕边缘（仅注入 `k4p-sbar.js`，不改 bundle） | `src/editor/sbar.js` + index.html |
 | `load` | 读入工作区加速：下拉结果缓存、已连接跳过影子解析、DOMParser 复用、消息分词缓存、测量 canvas 不挂 body（9 处 bundle + 注入 `k4p-load.js`） | bundle + `src/editor/load.js` + index.html |
-| `ux` | 操作体验修复：滚轮惯性/边界重置与串台拦截、变量列表飞窗 foreignObject 命中区、函数头拖动不弹重命名、搜索结果等加载完成再跳转、Ctrl+V 粘贴贴鼠标+连续右下偏移（3 处 bundle + 注入 `k4p-ux.js`） | bundle + `src/editor/ux.js` + index.html |
+| `ux` | 操作体验修复：滚轮惯性/边界重置与串台拦截、变量列表飞窗 foreignObject 命中区、函数头拖动不弹重命名、搜索结果等加载完成再跳转、Ctrl+V 粘贴贴鼠标+连续右下偏移；另含注释位置不漂移（去掉块宽差平移）与画板保存造型优化（不比全量 MD5、只为变化造型写中心点 op、未变字段不重复写文档）（共 7 处 bundle + 注入 `k4p-ux.js`） | bundle + `src/editor/ux.js` + index.html |
 | `num` | 运行时数值分派原生快路径（`__k4pNative` 可回退） | bundle |
 | `rt` | 解释器热路径 7 处（`get_list_id` 缓存 / 时钟 / 时间片 / 短路 / 变量读取） | bundle |
 | `df` | provider 域函数快路径（算术 / 列表替换 / 改变变量） | bundle |
@@ -1221,7 +1241,7 @@ prof 分析脚本：`tools/prof_top.js --stacks`（调用路径总时间）、`-
 | `window.__k4pVsel.snapshot()` | `{on, opens, filtered, picks, err}`（变量 / 列表下拉搜索） |
 | `?k4p_load=0` / `localStorage.k4p_load='0'` | 关掉读入工作区加速（下拉缓存 / 影子解析跳过 / DOMParser / 分词缓存 / 测量 canvas 不挂 body） |
 | `window.__k4pLoad.snapshot()` | `{on, vdHits, vdMiss, vdSize, tokSize}`（读入加速层） |
-| `?k4p_ux=0` / `localStorage.k4p_ux='0'` | 关掉操作体验修复（滚轮拦截 / 飞窗命中区 / 函数头拖动保护 / 搜索延迟跳转 / Ctrl+V 粘贴落点） |
+| `?k4p_ux=0` / `localStorage.k4p_ux='0'` | 关掉操作体验修复（滚轮拦截 / 飞窗命中区 / 函数头拖动保护 / 搜索延迟跳转 / Ctrl+V 粘贴落点；注释位置与画板保存两处缺陷修复不受此开关控制） |
 | `window.__k4pUx.snapshot()` | `{on, wheel:{total,swallowed,edge,ctxSwitch,reversed}, jump:{armed,focused,cancelled,timeout}, paste:{placed,bumped,fallback}, err}`（操作体验层） |
 | `Ctrl + = / - / 0` | 整页缩放（`userData/k4p-zoom.json`） |
 | `--restore` | 整体还原官方原版 |

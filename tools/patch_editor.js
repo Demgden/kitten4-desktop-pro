@@ -845,6 +845,51 @@ const UX_EDITS = [
       'if(t)l=t,u.move_by(o.vec2.fromValues(t.x,t.y)),__k4pUse&&window.__k4pPasteDone&&window.__k4pPasteDone(this,u,l);' +
       'else{if(n){var h=this.get_origin_offset_in_pixels(),f=this.get_paste_offset();',
   },
+  {
+    // 注释（块注释）位置重算时，原来只要 parent_width_ 和 first_row_width 不同就把 relative_position_[0] 平移
+    // (new-old)。加载/渲染中途块宽是瞬时值（比如子块还没渲染时 110，渲染完 496），于是每次重载工作区
+    // （切角色、重开）或拖动块触发重渲染，注释都会被悄悄挪 386px；而且这种挪动不发事件，同步文档里还是旧坐标，
+    // 切回角色时看起来就像"变回原地"。这里不再在 reposition 里改相对坐标：注释位置以用户拖出来的
+    // / 存档里的 relative_position_ 为准（不改序列化格式，块宽度变化不再把注释推走）。
+    name: '注释位置不再随块宽瞬时变化漂移（拖完切角色/动积木不再回退或变形）',
+    tag: '/*k4p-ux:cmtpos*/',
+    old:
+      'if(this.parent_width_&&this.parent_width_!==this.parent_block_.first_row_width)this.relative_position_[0]>this.parent_width_/2&&(this.relative_position_[0]-=this.parent_width_,this.relative_position_[0]+=this.parent_block_.first_row_width);this.parent_width_=this.parent_block_.first_row_width,',
+    new:
+      '/*k4p-ux:cmtpos*/this.parent_width_=this.parent_block_.first_row_width,',
+  },
+  {
+    // 画板点「完成」保存造型：原逻辑对全部造型逐个算 JS MD5 来
+    // 判断"图片变没变"，造型越多越慢（纯 JS MD5 只有 ~1MB/s，67 个造型能卡近 1 秒）。
+    // 未编辑的造型 B 就是缓存里的 base64_url 原串，直接比字符串即可（同一引用 O(1)）。
+    name: '画板保存造型：未改动造型不再逐个算 JS MD5（改比 base64 字符串）',
+    tag: '/*k4p-ux:stylesavemd5*/',
+    old: 'if(!g[L]||g[L].base64_md5!==Object(x.a)(B)){e.next=36;break}',
+    new: '/*k4p-ux:stylesavemd5*/if(!g[L]||g[L].base64_url!==B){e.next=36;break}',
+  },
+  {
+    // 画板保存时原来无条件给"每个造型"发一条 rotate_center 的文档 op；每条 op 都会触发一次
+    // state 全量深合并（lodash mergeWith），造型越多越卡（67 个 = 67 次重合并）。
+    // 只把中心和存档里不一样的造型写进去（未变的一个都不发）。
+    name: '画板保存造型：旋转中心只写真正变化的造型（不再每个造型发一条 op）',
+    tag: '/*k4p-ux:styletc*/',
+    old: 'case 73:w.push({id:L,rotate_center:P});case 74:',
+    new:
+      'case 73:/*k4p-ux:styletc*/var __rc=p[L]&&p[L].rotate_center;' +
+      '(!__rc||Math.abs(__rc.x-P.x)>1e-4||Math.abs(__rc.y-P.y)>1e-4)&&w.push({id:L,rotate_center:P});case 74:',
+  },
+  {
+    // 保存收尾的 3 条文档 op（造型顺序 / 角色中心与位置 / 当前造型）原来每次都发，
+    // 即使内容一模一样也会各自触发一次文档回调 + 全量状态深合并。没变就跳过。
+    name: '画板保存造型：造型顺序 / 角色位置 / 当前造型未变时不再重复写文档',
+    tag: '/*k4p-ux:stylesave*/',
+    old:
+      'Y.a.style.set_style_order(n,h.id),u!==C.b.scene&&Y.a.actor.set_actor_rotate_center(h.id,{x:v,y:y},w),Y.a.style.set_current_style_id(h.id,c),',
+    new:
+      '/*k4p-ux:stylesave*/(n.length!==f.length||n.some(function(x,i){return x!==f[i]}))&&Y.a.style.set_style_order(n,h.id),' +
+      'u!==C.b.scene&&(w.length||Math.abs(h.x-v)>1e-4||Math.abs(h.y-y)>1e-4)&&Y.a.actor.set_actor_rotate_center(h.id,{x:v,y:y},w),' +
+      'h.current_style_id!==c&&Y.a.style.set_current_style_id(h.id,c),',
+  },
 ];
 
 function backup(file) {
